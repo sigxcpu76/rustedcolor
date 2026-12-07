@@ -53,28 +53,28 @@ jobs:
       - name: Test and build release binary
         run: |
           cargo test --release --workspace
-          cargo build --release --bin openrgb-rs
+          cargo build --release --bin rustedcolor
 
       - name: Package AppImage (x86_64)
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME:-dev}"
-          APPDIR="OpenRGB-rs.AppDir"
+          APPDIR="RustedColor.AppDir"
           rm -rf "$APPDIR"
           mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/icons/hicolor/512x512/apps"
 
-          install -m 755 target/release/openrgb-rs "$APPDIR/usr/bin/openrgb-rs"
-          cp assets/openrgb-rs.png "$APPDIR/openrgb-rs.png"
-          cp assets/openrgb-rs.png "$APPDIR/usr/share/icons/hicolor/512x512/apps/openrgb-rs.png"
+          install -m 755 target/release/rustedcolor "$APPDIR/usr/bin/rustedcolor"
+          cp assets/rustedcolor.png "$APPDIR/rustedcolor.png"
+          cp assets/rustedcolor.png "$APPDIR/usr/share/icons/hicolor/512x512/apps/rustedcolor.png"
 
-          cat > "$APPDIR/openrgb-rs.desktop" <<'EOF'
+          cat > "$APPDIR/rustedcolor.desktop" <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=RustedColor
           Comment=OpenRGB rewritten in Rust with embedded Effects & Hardware Sync
-          Exec=openrgb-rs
-          Icon=openrgb-rs
+          Exec=rustedcolor
+          Icon=rustedcolor
           Terminal=false
           Categories=Utility;
           EOF
@@ -82,7 +82,7 @@ jobs:
           cat > "$APPDIR/AppRun" <<'EOF'
           #!/usr/bin/env bash
           HERE="$(dirname "$(readlink -f "${0}")")"
-          exec "$HERE/usr/bin/openrgb-rs" "$@"
+          exec "$HERE/usr/bin/rustedcolor" "$@"
           EOF
           chmod +x "$APPDIR/AppRun"
 

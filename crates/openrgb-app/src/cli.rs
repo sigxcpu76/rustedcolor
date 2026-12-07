@@ -4,7 +4,7 @@ use openrgb_core::{ResourceManager, RgbColor};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "openrgb-rs", version, about = "OpenRGB rewritten in Rust with embedded Effects & Hardware Sync")]
+#[command(name = "rustedcolor", version, about = "RustedColor — OpenRGB rewritten in Rust with embedded Effects & Hardware Sync")]
 pub struct CliArgs {
     /// Launch GUI even when CLI flags are supplied
     #[arg(long)]

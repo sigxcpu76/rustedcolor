@@ -64,23 +64,23 @@ sudo pacman -S pkgconf hidapi libusb libxkbcommon wayland mesa
 
 ### Build & Run
 ```bash
-cargo build --release --bin openrgb-rs
-./target/release/openrgb-rs
+cargo build --release --bin rustedcolor
+./target/release/rustedcolor
 ```
 
 ### CLI Examples
 ```bash
 # List detected hardware with full zone & mode details
-openrgb-rs --list-detailed
+rustedcolor --list-detailed
 
 # Set device 0 to Direct mode and apply magenta
-openrgb-rs -d 0 -m Direct -c magenta
+rustedcolor -d 0 -m Direct -c magenta
 
 # Resize zone 0 on device 1 to 100 LEDs (saved automatically)
-openrgb-rs -d 1 -z 0 --size 100
+rustedcolor -d 1 -z 0 --size 100
 
 # Run headless OpenRGB SDK server on port 6742
-openrgb-rs --server
+rustedcolor --server
 ```
 
 ---

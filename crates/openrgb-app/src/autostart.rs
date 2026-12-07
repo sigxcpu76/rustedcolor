@@ -50,7 +50,7 @@ impl AutostartConfig {
     pub fn preview_exec(&self) -> String {
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "openrgb-rs".to_string());
+            .unwrap_or_else(|_| "rustedcolor".to_string());
         let args = self.build_args();
         if args.is_empty() {
             exe
@@ -64,7 +64,7 @@ pub fn autostart_desktop_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("autostart")
-        .join("openrgb-rs.desktop")
+        .join("rustedcolor.desktop")
 }
 
 pub fn is_autostart_enabled() -> bool {

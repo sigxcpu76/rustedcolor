@@ -3,6 +3,7 @@ mod cli;
 mod gui;
 mod icons;
 mod theme;
+mod tray;
 
 use anyhow::Result;
 use clap::Parser;
@@ -76,13 +77,19 @@ fn main() -> Result<()> {
     let hw_sync = HardwareSyncEngine::new(rm.clone());
 
     let start_minimized = args.startminimized;
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 740.0])
+        .with_min_inner_size([880.0, 560.0])
+        .with_title("RustedColor");
+    if let Some(icon) = tray::load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([880.0, 560.0])
-            .with_title("RustedColor"),
+        viewport,
         ..Default::default()
     };
+
+    let tray_handle = tray::TrayHandle::spawn();
 
     eframe::run_native(
         "RustedColor",
@@ -94,6 +101,7 @@ fn main() -> Result<()> {
                 effects,
                 hw_sync,
                 sdk,
+                tray_handle,
                 start_minimized,
             )))
         }),

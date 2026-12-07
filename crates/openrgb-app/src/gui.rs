@@ -12,6 +12,7 @@ use crate::theme::{
     AppTheme, Palette, apply_theme, card_frame, danger_btn, pill_badge, primary_btn, secondary_btn,
     success_btn,
 };
+use crate::tray::{TrayCommand, TrayHandle};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum Tab {
@@ -64,6 +65,11 @@ pub struct OpenRgbGui {
     // Autostart settings state
     autostart_cfg: crate::autostart::AutostartConfig,
 
+    // System tray & window visibility state
+    tray: TrayHandle,
+    minimize_to_tray: bool,
+    window_visible: bool,
+    allow_exit: bool,
     pending_minimize: bool,
 }
 
@@ -74,6 +80,7 @@ impl OpenRgbGui {
         mut effects: EffectsEngine,
         mut hw_sync: HardwareSyncEngine,
         sdk: SdkServer,
+        tray: TrayHandle,
         start_minimized: bool,
     ) -> Self {
         icons::install_fonts(&cc.egui_ctx);
@@ -93,6 +100,13 @@ impl OpenRgbGui {
         let first_effect = effects.with_instances(|v| v.first().map(|e| e.id));
         let first_measure = hw_sync.with_measures(|v| v.first().map(|m| m.id));
 
+        let saved_minimize_to_tray = rm
+            .settings
+            .read()
+            .get_section("MinimizeToTray")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
         Self {
             rm,
             effects,
@@ -110,6 +124,10 @@ impl OpenRgbGui {
             new_measure_name: "CPU Temp".into(),
             new_profile_name: "default".into(),
             autostart_cfg: crate::autostart::read_autostart_config(),
+            tray,
+            minimize_to_tray: saved_minimize_to_tray,
+            window_visible: !start_minimized,
+            allow_exit: false,
             pending_minimize: start_minimized,
         }
     }
@@ -1124,6 +1142,17 @@ impl OpenRgbGui {
                     &mut self.autostart_cfg.enabled,
                     "Launch automatically on login (XDG Autostart)",
                 );
+                if ui
+                    .checkbox(
+                        &mut self.minimize_to_tray,
+                        "Minimize to system tray instead of closing",
+                    )
+                    .changed()
+                {
+                    let mut settings = self.rm.settings.write();
+                    settings.set_section("MinimizeToTray", serde_json::json!(self.minimize_to_tray));
+                    let _ = settings.save();
+                }
                 ui.add_enabled_ui(self.autostart_cfg.enabled, |ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.autostart_cfg.start_minimized, "Start Minimized");
@@ -1227,9 +1256,52 @@ impl eframe::App for OpenRgbGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.pending_minimize {
             self.pending_minimize = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.window_visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        ctx.request_repaint_after(Duration::from_millis(33));
+
+        // Intercept window close button -> hide to system tray instead of taskbar/exit
+        if ctx.input(|i| i.viewport().close_requested()) && self.minimize_to_tray && !self.allow_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.window_visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Handle system tray commands
+        while let Ok(cmd) = self.tray.rx.try_recv() {
+            match cmd {
+                TrayCommand::ToggleWindow => {
+                    self.window_visible = !self.window_visible;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.window_visible));
+                    if self.window_visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                TrayCommand::ShowWindow => {
+                    self.window_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::AllOff => {
+                    self.effects.stop_all();
+                    self.hw_sync.stop_all();
+                    for ctrl_arc in self.rm.controllers() {
+                        let mut ctrl = ctrl_arc.lock();
+                        ctrl.state_mut().set_all_leds(RgbColor::BLACK);
+                        let _ = ctrl.device_update_leds();
+                    }
+                    self.status_msg = "All LEDs turned off (tray)".into();
+                }
+                TrayCommand::Quit => {
+                    self.allow_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(50));
         let p = self.theme.palette();
 
         // Left Primary Navigation Rail
