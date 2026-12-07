@@ -61,6 +61,9 @@ pub struct OpenRgbGui {
     // Profiles tab state
     new_profile_name: String,
 
+    // Autostart settings state
+    autostart_cfg: crate::autostart::AutostartConfig,
+
     pending_minimize: bool,
 }
 
@@ -106,6 +109,7 @@ impl OpenRgbGui {
             selected_measure_id: first_measure,
             new_measure_name: "CPU Temp".into(),
             new_profile_name: "default".into(),
+            autostart_cfg: crate::autostart::read_autostart_config(),
             pending_minimize: start_minimized,
         }
     }
@@ -1093,25 +1097,109 @@ impl OpenRgbGui {
 
             // System & Autostart card
             card_frame(p).show(ui, |ui| {
-                ui.label(RichText::new(format!("{}  System Integration", icons::COG)).size(16.0).strong());
-                ui.add_space(6.0);
-                let mut autostart = crate::autostart::is_autostart_enabled();
-                if ui
-                    .checkbox(&mut autostart, "Launch automatically on login (XDG Autostart)")
-                    .changed()
-                {
-                    if autostart {
-                        match crate::autostart::enable_autostart("--startminimized") {
-                            Ok(path) => self.status_msg = format!("Autostart enabled: {}", path.display()),
-                            Err(e) => self.status_msg = format!("Autostart error: {e}"),
-                        }
+                let active_on_disk = crate::autostart::is_autostart_enabled();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}  Autostart & Startup Options", icons::COG))
+                            .size(16.0)
+                            .strong(),
+                    );
+                    if active_on_disk {
+                        pill_badge(ui, p.success_bg.gamma_multiply(0.25), p.success, "ENABLED");
                     } else {
-                        match crate::autostart::disable_autostart() {
-                            Ok(()) => self.status_msg = "Autostart disabled".into(),
+                        pill_badge(ui, p.pill_bg, p.text_muted, "DISABLED");
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Desktop entry: {}",
+                        crate::autostart::autostart_desktop_path().display()
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+                ui.add_space(6.0);
+
+                ui.checkbox(
+                    &mut self.autostart_cfg.enabled,
+                    "Launch automatically on login (XDG Autostart)",
+                );
+                ui.add_enabled_ui(self.autostart_cfg.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.autostart_cfg.start_minimized, "Start Minimized");
+                        ui.checkbox(&mut self.autostart_cfg.start_server, "Start SDK Server");
+                        if self.autostart_cfg.start_server {
+                            ui.add(
+                                egui::DragValue::new(&mut self.autostart_cfg.server_port)
+                                    .range(1024..=65535)
+                                    .prefix("Port: "),
+                            );
+                        }
+                    });
+
+                    let profiles = self.rm.profiles.read().list_profiles();
+                    ui.horizontal(|ui| {
+                        ui.label("Load Profile:");
+                        let sel_text = if self.autostart_cfg.profile.is_empty() {
+                            "(None)"
+                        } else {
+                            self.autostart_cfg.profile.as_str()
+                        };
+                        egui::ComboBox::from_id_salt("autostart_profile_combo")
+                            .selected_text(sel_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.autostart_cfg.profile, String::new(), "(None)");
+                                for prof in &profiles {
+                                    ui.selectable_value(&mut self.autostart_cfg.profile, prof.clone(), prof);
+                                }
+                            });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Extra Args:");
+                        ui.text_edit_singleline(&mut self.autostart_cfg.extra_args);
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Command: {}", self.autostart_cfg.preview_exec()))
+                        .size(11.5)
+                        .monospace()
+                        .color(p.text_muted),
+                );
+                if let Some(ref cur) = self.autostart_cfg.current_exec {
+                    ui.label(
+                        RichText::new(format!("Active on disk: {}", cur))
+                            .size(11.5)
+                            .monospace()
+                            .color(p.accent),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if primary_btn(ui, p, icons::SAVE, "Apply Autostart").clicked() {
+                        match crate::autostart::apply_autostart_config(&self.autostart_cfg) {
+                            Ok(Some(path)) => {
+                                self.autostart_cfg = crate::autostart::read_autostart_config();
+                                self.status_msg = format!("Autostart saved: {}", path.display());
+                            }
+                            Ok(None) => {
+                                self.autostart_cfg = crate::autostart::read_autostart_config();
+                                self.status_msg = "Autostart disabled".into();
+                            }
                             Err(e) => self.status_msg = format!("Autostart error: {e}"),
                         }
                     }
-                }
+                    if secondary_btn(ui, p, icons::REFRESH, "Check Status").clicked() {
+                        self.autostart_cfg = crate::autostart::read_autostart_config();
+                        self.status_msg = if self.autostart_cfg.enabled {
+                            "Autostart is enabled".into()
+                        } else {
+                            "Autostart is disabled".into()
+                        };
+                    }
+                });
             });
 
             ui.add_space(10.0);
