@@ -1,8 +1,10 @@
 pub mod color;
 pub mod controller;
+pub mod gpu_i2c_windows;
 pub mod i2c_linux;
 pub mod mock_transport;
 pub mod network;
+pub mod pawnio_windows;
 pub mod platform;
 pub mod profile;
 pub mod resource_manager;
@@ -18,6 +20,12 @@ mod tests;
 
 pub use color::RgbColor;
 pub use controller::{ControllerState, RgbController};
+pub use gpu_i2c_windows::enumerate_windows_gpu_i2c_buses;
+#[cfg(target_os = "windows")]
+pub use gpu_i2c_windows::{WindowsNvapiI2cBus, open_nvapi_i2c_bus};
+pub use pawnio_windows::is_pawnio_available;
+#[cfg(target_os = "windows")]
+pub use pawnio_windows::PawnIoDevice;
 pub use i2c_linux::{
     I2C_SMBUS_BLOCK_DATA, I2C_SMBUS_BYTE, I2C_SMBUS_BYTE_DATA, I2C_SMBUS_I2C_BLOCK_DATA,
     I2C_SMBUS_QUICK, I2C_SMBUS_READ, I2C_SMBUS_WORD_DATA, I2C_SMBUS_WRITE, I2cBusInfo,

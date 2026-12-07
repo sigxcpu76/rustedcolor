@@ -49,29 +49,54 @@ struct I2cSmbusIoctlData {
     data: *mut SmbusData,
 }
 
-/// Native Linux `/dev/i2c-N` SMBus transport using `I2C_SLAVE` + `I2C_SMBUS` ioctls.
+/// Native I2C/SMBus transport: `/dev/i2c-N` ioctls on Linux, NVAPI GPU I2C on Windows.
 pub struct LinuxI2cBus {
     pub info: I2cBusInfo,
     dev_path_str: String,
-    #[allow(dead_code)]
+    #[cfg(target_os = "linux")]
     file: File,
-    #[allow(dead_code)]
+    #[cfg(target_os = "linux")]
     current_addr: Option<u8>,
+    #[cfg(target_os = "windows")]
+    nvapi: crate::gpu_i2c_windows::WindowsNvapiI2cBus,
 }
 
 impl LinuxI2cBus {
     pub fn open(info: I2cBusInfo) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&info.dev_path)?;
-        let dev_path_str = info.dev_path.to_string_lossy().into_owned();
-        Ok(Self {
-            info,
-            dev_path_str,
-            file,
-            current_addr: None,
-        })
+        #[cfg(target_os = "linux")]
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&info.dev_path)?;
+            let dev_path_str = info.dev_path.to_string_lossy().into_owned();
+            Ok(Self {
+                info,
+                dev_path_str,
+                file,
+                current_addr: None,
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let dev_path_str = info.dev_path.to_string_lossy().into_owned();
+            if let Some(idx_str) = dev_path_str.strip_prefix("NVAPI-GPU-")
+                && let Ok(gpu_idx) = idx_str.parse::<usize>()
+            {
+                let nvapi = crate::gpu_i2c_windows::open_nvapi_i2c_bus(gpu_idx, info.clone())?;
+                return Ok(Self {
+                    info,
+                    dev_path_str,
+                    nvapi,
+                });
+            }
+            anyhow::bail!("Unsupported Windows I2C bus '{}'", dev_path_str)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = info;
+            anyhow::bail!("I2C/SMBus not supported on this OS")
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -165,10 +190,14 @@ impl I2cTransport for LinuxI2cBus {
             self.smbus_ioctl(addr, I2C_SMBUS_READ, reg, I2C_SMBUS_BYTE_DATA, &mut data)?;
             Ok(unsafe { data.byte })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            self.nvapi.read_byte_data(addr, reg)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (addr, reg);
-            anyhow::bail!("Linux I2C not supported on this OS")
+            anyhow::bail!("I2C not supported on this OS")
         }
     }
 
@@ -178,10 +207,14 @@ impl I2cTransport for LinuxI2cBus {
             let mut data = SmbusData { byte: val };
             self.smbus_ioctl(addr, I2C_SMBUS_WRITE, reg, I2C_SMBUS_BYTE_DATA, &mut data)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            self.nvapi.write_byte_data(addr, reg, val)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (addr, reg, val);
-            anyhow::bail!("Linux I2C not supported on this OS")
+            anyhow::bail!("I2C not supported on this OS")
         }
     }
 
@@ -244,10 +277,14 @@ impl I2cTransport for LinuxI2cBus {
                 &mut data,
             )
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            self.nvapi.write_block_data(addr, reg, payload)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (addr, reg, payload);
-            anyhow::bail!("Linux I2C not supported on this OS")
+            anyhow::bail!("I2C not supported on this OS")
         }
     }
 
@@ -372,9 +409,15 @@ fn find_pci_ancestor_dir(sys_path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Enumerate Linux I2C/SMBus adapters from `/sys/bus/i2c/devices/i2c-*`.
+/// Enumerate I2C/SMBus adapters (Linux `/sys/bus/i2c/devices/i2c-*`, Windows NVAPI GPU I2C).
 pub fn enumerate_i2c_buses() -> Vec<I2cBusInfo> {
-    let mut buses = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        return crate::gpu_i2c_windows::enumerate_windows_gpu_i2c_buses();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut buses = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/bus/i2c/devices") else {
         return buses;
     };
@@ -416,4 +459,5 @@ pub fn enumerate_i2c_buses() -> Vec<I2cBusInfo> {
     }
     buses.sort_by_key(|b| b.bus_id);
     buses
+    }
 }

@@ -1,5 +1,7 @@
 use parking_lot::Mutex;
+#[cfg(not(target_os = "windows"))]
 use std::io::Read;
+#[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,88 +74,68 @@ impl AudioCapture {
         let handle = thread::Builder::new()
             .name("rustedcolor-audio-fft".into())
             .spawn(move || {
-                let monitor_source = default_monitor_source();
-                info!(
-                    "Starting audio loopback capture (source: {:?})",
-                    monitor_source
-                );
-                let mut cmd = Command::new("parec");
-                cmd.args([
-                    "--format=float32le",
-                    "--rate=44100",
-                    "--channels=1",
-                    "--latency-msec=20",
-                ]);
-                if let Some(ref src) = monitor_source {
-                    cmd.arg(format!("--device={}", src));
+                #[cfg(target_os = "windows")]
+                {
+                    run_windows_wasapi_loopback(running, spectrum);
+                    return;
                 }
-                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
 
-                let mut child = match cmd.spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        warn!("Failed to spawn `parec` for audio effects: {e}");
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let monitor_source = default_monitor_source();
+                    info!(
+                        "Starting audio loopback capture (source: {:?})",
+                        monitor_source
+                    );
+                    let mut cmd = Command::new("parec");
+                    cmd.args([
+                        "--format=float32le",
+                        "--rate=44100",
+                        "--channels=1",
+                        "--latency-msec=20",
+                    ]);
+                    if let Some(ref src) = monitor_source {
+                        cmd.arg(format!("--device={}", src));
+                    }
+                    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+
+                    let mut child = match cmd.spawn() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            warn!("Failed to spawn `parec` for audio effects: {e}");
+                            running.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    };
+
+                    let Some(mut stdout) = child.stdout.take() else {
+                        let _ = child.kill();
                         running.store(false, Ordering::SeqCst);
                         return;
-                    }
-                };
+                    };
 
-                let Some(mut stdout) = child.stdout.take() else {
+                    let mut raw = [0u8; FFT_SIZE * 4];
+                    let mut samples = [0.0f32; FFT_SIZE];
+                    while running.load(Ordering::SeqCst) {
+                        if stdout.read_exact(&mut raw).is_err() {
+                            break;
+                        }
+                        for i in 0..FFT_SIZE {
+                            samples[i] = f32::from_le_bytes([
+                                raw[i * 4],
+                                raw[i * 4 + 1],
+                                raw[i * 4 + 2],
+                                raw[i * 4 + 3],
+                            ]);
+                        }
+                        process_audio_frame(&samples, &spectrum);
+                    }
+
                     let _ = child.kill();
+                    let _ = child.wait();
                     running.store(false, Ordering::SeqCst);
-                    return;
-                };
-
-                let mut raw = [0u8; FFT_SIZE * 4];
-                let mut re = [0.0f32; FFT_SIZE];
-                let mut im = [0.0f32; FFT_SIZE];
-                let hann: Vec<f32> = (0..FFT_SIZE)
-                    .map(|i| {
-                        0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (FFT_SIZE - 1) as f32).cos())
-                    })
-                    .collect();
-
-                while running.load(Ordering::SeqCst) {
-                    if stdout.read_exact(&mut raw).is_err() {
-                        break;
-                    }
-                    let mut sum_sq = 0.0f32;
-                    for i in 0..FFT_SIZE {
-                        let s = f32::from_le_bytes([
-                            raw[i * 4],
-                            raw[i * 4 + 1],
-                            raw[i * 4 + 2],
-                            raw[i * 4 + 3],
-                        ]);
-                        sum_sq += s * s;
-                        re[i] = s * hann[i];
-                        im[i] = 0.0;
-                    }
-                    fft_in_place(&mut re, &mut im);
-
-                    let rms = (sum_sq / FFT_SIZE as f32).sqrt();
-                    let mut spec = spectrum.lock();
-                    spec.amplitude = spec.amplitude * 0.6 + (rms * 4.0).clamp(0.0, 1.0) * 0.4;
-
-                    for k in 0..HALF_FFT {
-                        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_SIZE as f32 * 0.25);
-                        let val = mag.clamp(0.0, 1.0);
-                        spec.bins[k] = spec.bins[k] * 0.55 + val * 0.45;
-                    }
-
-                    for b in 0..16 {
-                        let start = b * (HALF_FFT / 16);
-                        let end = start + (HALF_FFT / 16);
-                        let avg = spec.bins[start..end].iter().sum::<f32>() / (end - start) as f32;
-                        spec.bands[b] = (avg * 2.2).clamp(0.0, 1.0);
-                    }
-                    spec.bass = ((spec.bands[0] + spec.bands[1]) * 0.5).clamp(0.0, 1.0);
+                    info!("Audio loopback capture stopped");
                 }
-
-                let _ = child.kill();
-                let _ = child.wait();
-                running.store(false, Ordering::SeqCst);
-                info!("Audio loopback capture stopped");
             })
             .ok();
 
@@ -174,6 +156,100 @@ impl Drop for AudioCapture {
     }
 }
 
+fn process_audio_frame(samples: &[f32; FFT_SIZE], spectrum: &Arc<Mutex<AudioSpectrum>>) {
+    let mut re = [0.0f32; FFT_SIZE];
+    let mut im = [0.0f32; FFT_SIZE];
+    let mut sum_sq = 0.0f32;
+    for i in 0..FFT_SIZE {
+        let s = samples[i];
+        sum_sq += s * s;
+        let hann = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (FFT_SIZE - 1) as f32).cos());
+        re[i] = s * hann;
+    }
+    fft_in_place(&mut re, &mut im);
+
+    let rms = (sum_sq / FFT_SIZE as f32).sqrt();
+    let mut spec = spectrum.lock();
+    spec.amplitude = spec.amplitude * 0.6 + (rms * 4.0).clamp(0.0, 1.0) * 0.4;
+
+    for k in 0..HALF_FFT {
+        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_SIZE as f32 * 0.25);
+        let val = mag.clamp(0.0, 1.0);
+        spec.bins[k] = spec.bins[k] * 0.55 + val * 0.45;
+    }
+
+    for b in 0..16 {
+        let start = b * (HALF_FFT / 16);
+        let end = start + (HALF_FFT / 16);
+        let avg = spec.bins[start..end].iter().sum::<f32>() / (end - start) as f32;
+        spec.bands[b] = (avg * 2.2).clamp(0.0, 1.0);
+    }
+    spec.bass = ((spec.bands[0] + spec.bands[1]) * 0.5).clamp(0.0, 1.0);
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_wasapi_loopback(running: Arc<AtomicBool>, spectrum: Arc<Mutex<AudioSpectrum>>) {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        warn!("No Windows default audio output device for WASAPI loopback");
+        running.store(false, Ordering::SeqCst);
+        return;
+    };
+    let Ok(cfg) = device.default_output_config() else {
+        warn!("Failed to query Windows WASAPI output config");
+        running.store(false, Ordering::SeqCst);
+        return;
+    };
+    let channels = cfg.channels().max(1) as usize;
+    let stream_cfg: cpal::StreamConfig = cfg.into();
+    info!(
+        "Starting Windows WASAPI loopback capture ({} Hz, {} ch)",
+        stream_cfg.sample_rate.0, channels
+    );
+
+    let mut ring = Vec::with_capacity(FFT_SIZE);
+    let spec_cb = spectrum.clone();
+    let stream = match device.build_input_stream(
+        &stream_cfg,
+        move |data: &[f32], _| {
+            for frame in data.chunks(channels) {
+                let mono = frame.iter().copied().sum::<f32>() / channels as f32;
+                ring.push(mono);
+                if ring.len() >= FFT_SIZE {
+                    let mut buf = [0.0f32; FFT_SIZE];
+                    buf.copy_from_slice(&ring[..FFT_SIZE]);
+                    ring.clear();
+                    process_audio_frame(&buf, &spec_cb);
+                }
+            }
+        },
+        move |err| warn!("WASAPI loopback stream error: {err}"),
+        None,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to build WASAPI loopback stream: {e}");
+            running.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+
+    if let Err(e) = stream.play() {
+        warn!("Failed to start WASAPI loopback stream: {e}");
+        running.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    while running.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(stream);
+    info!("Windows WASAPI loopback capture stopped");
+}
+
+#[cfg(not(target_os = "windows"))]
 fn default_monitor_source() -> Option<String> {
     let out = Command::new("pactl").arg("get-default-sink").output().ok()?;
     if !out.status.success() {

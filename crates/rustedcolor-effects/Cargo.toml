@@ -13,3 +13,6 @@ tracing.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 gif.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = "0.15"
