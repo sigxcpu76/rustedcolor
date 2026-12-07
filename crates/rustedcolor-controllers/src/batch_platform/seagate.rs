@@ -307,7 +307,7 @@ pub fn detect_seagate() -> Vec<Box<dyn RgbController>> {
 pub fn detect_seagate() -> Vec<Box<dyn RgbController>> {
     #[cfg(target_os = "windows")]
     {
-        let _: fn(&str) -> Result<WindowsSptiScsi> = WindowsSptiScsi::open;
+        let _: fn(String) -> Result<WindowsSptiScsi> = WindowsSptiScsi::open;
         Vec::new()
     }
     #[cfg(not(target_os = "windows"))]
