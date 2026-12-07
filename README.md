@@ -1,7 +1,6 @@
 # RustedColor
 
-[![CI](https://github.com/sigxcpu76/rustedcolor/actions/workflows/ci.yml/badge.svg)](https://github.com/sigxcpu76/rustedcolor/actions/workflows/ci.yml)
-[![Release Linux AppImage](https://github.com/sigxcpu76/rustedcolor/actions/workflows/release.yml/badge.svg)](https://github.com/sigxcpu76/rustedcolor/actions/workflows/release.yml)
+[![Build & Release Linux AppImage](https://github.com/sigxcpu76/rustedcolor/actions/workflows/release.yml/badge.svg)](https://github.com/sigxcpu76/rustedcolor/actions/workflows/release.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/sigxcpu76/rustedcolor)](https://github.com/sigxcpu76/rustedcolor/releases)
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)

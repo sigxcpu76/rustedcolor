@@ -35,3 +35,8 @@ openrgb-sdk = { path = "crates/openrgb-sdk" }
 openrgb-controllers = { path = "crates/openrgb-controllers" }
 openrgb-effects = { path = "crates/openrgb-effects" }
 openrgb-hardware-sync = { path = "crates/openrgb-hardware-sync" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+strip = true
