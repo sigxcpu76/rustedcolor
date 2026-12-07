@@ -89,12 +89,12 @@ rustedcolor --server
 
 ```text
 crates/
-├── openrgb-core/           # Core types, RgbController trait, HID & Linux I2C/SMBus, profiles, settings
-├── openrgb-sdk/            # OpenRGB Network SDK TCP server (protocol v0–v5)
-├── openrgb-controllers/    # Hardware device controllers & detectors
-├── openrgb-effects/        # Embedded 54-effect engine + PipeWire/PulseAudio FFT audio capture
-├── openrgb-hardware-sync/  # Embedded Linux telemetry & color-gradient sync engine
-└── openrgb-app/            # CLI + egui/eframe GUI with MDI icons & GitHub Dark/Light themes
+├── rustedcolor-core/           # Core types, RgbController trait, HID & Linux I2C/SMBus, profiles, settings
+├── rustedcolor-sdk/            # OpenRGB Network SDK TCP server (protocol v0–v5)
+├── rustedcolor-controllers/    # Hardware device controllers & detectors
+├── rustedcolor-effects/        # Embedded 54-effect engine + PipeWire/PulseAudio FFT audio capture
+├── rustedcolor-hardware-sync/  # Embedded Linux telemetry & color-gradient sync engine
+└── rustedcolor-app/            # CLI + egui/eframe GUI with MDI icons & GitHub Dark/Light themes
 ```
 
 ---

@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/openrgb-core",
-    "crates/openrgb-sdk",
-    "crates/openrgb-controllers",
-    "crates/openrgb-effects",
-    "crates/openrgb-hardware-sync",
-    "crates/openrgb-app",
+    "crates/rustedcolor-core",
+    "crates/rustedcolor-sdk",
+    "crates/rustedcolor-controllers",
+    "crates/rustedcolor-effects",
+    "crates/rustedcolor-hardware-sync",
+    "crates/rustedcolor-app",
 ]
 
 [workspace.package]
@@ -30,11 +30,11 @@ hidapi = { version = "2.6", default-features = false, features = ["linux-native"
 eframe = "0.31"
 egui = "0.31"
 
-openrgb-core = { path = "crates/openrgb-core" }
-openrgb-sdk = { path = "crates/openrgb-sdk" }
-openrgb-controllers = { path = "crates/openrgb-controllers" }
-openrgb-effects = { path = "crates/openrgb-effects" }
-openrgb-hardware-sync = { path = "crates/openrgb-hardware-sync" }
+rustedcolor-core = { path = "crates/rustedcolor-core" }
+rustedcolor-sdk = { path = "crates/rustedcolor-sdk" }
+rustedcolor-controllers = { path = "crates/rustedcolor-controllers" }
+rustedcolor-effects = { path = "crates/rustedcolor-effects" }
+rustedcolor-hardware-sync = { path = "crates/rustedcolor-hardware-sync" }
 
 [profile.release]
 opt-level = 3
