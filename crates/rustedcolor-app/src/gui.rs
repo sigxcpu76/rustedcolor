@@ -1,18 +1,15 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rustedcolor_controllers::VirtualController;
-use rustedcolor_core::{ModeFlags, ResourceManager, RgbColor};
-use rustedcolor_effects::{EffectsEngine, ZoneTarget, available_effects};
-use rustedcolor_hardware_sync::{ColorStop, HardwareSyncEngine, SyncZoneTarget};
-use rustedcolor_sdk::SdkServer;
-use std::sync::Arc;
-use std::time::Duration;
+use rustedcolor_core::{MatrixMap, ModeFlags, RgbColor};
+use rustedcolor_effects::{ZoneTarget, available_effects};
+use rustedcolor_hardware_sync::{ColorStop, SyncZoneTarget};
+use std::time::{Duration, Instant};
 
 use crate::icons;
+use crate::ipc::{IpcClient, IpcRequest, IpcResponse, UiSnapshot};
 use crate::theme::{
     AppTheme, Palette, apply_theme, card_frame, danger_btn, pill_badge, primary_btn, secondary_btn,
     success_btn,
 };
-use crate::tray::{TrayCommand, TrayHandle};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum Tab {
@@ -38,10 +35,9 @@ const PRESET_SWATCHES: &[(&str, [u8; 3])] = &[
 ];
 
 pub struct RustedColorGui {
-    rm: Arc<ResourceManager>,
-    effects: EffectsEngine,
-    hw_sync: HardwareSyncEngine,
-    sdk: SdkServer,
+    client: IpcClient,
+    snap: UiSnapshot,
+    last_refresh: Instant,
     active_tab: Tab,
     theme: AppTheme,
 
@@ -64,93 +60,120 @@ pub struct RustedColorGui {
 
     // Autostart settings state
     autostart_cfg: crate::autostart::AutostartConfig,
-
-    // System tray & window visibility state
-    tray: TrayHandle,
-    minimize_to_tray: bool,
-    window_visible: bool,
-    allow_exit: bool,
-    pending_minimize: bool,
 }
 
 impl RustedColorGui {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        rm: Arc<ResourceManager>,
-        mut effects: EffectsEngine,
-        mut hw_sync: HardwareSyncEngine,
-        sdk: SdkServer,
-        tray: TrayHandle,
-        start_minimized: bool,
-    ) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, client: IpcClient) -> Self {
         icons::install_fonts(&cc.egui_ctx);
 
-        let saved_theme = rm
-            .settings
-            .read()
-            .get_section("RustedColorTheme")
-            .and_then(|v| v.as_str())
-            .map(AppTheme::from_str)
-            .unwrap_or(AppTheme::GitHubDark);
-        apply_theme(&cc.egui_ctx, saved_theme);
+        let snap = match client.call(&IpcRequest::GetSnapshot) {
+            Ok(IpcResponse::Snapshot(s)) => *s,
+            _ => UiSnapshot::default(),
+        };
+        let theme = AppTheme::from_str(&snap.theme);
+        apply_theme(&cc.egui_ctx, theme);
 
-        effects.start_worker();
-        hw_sync.start_worker();
-
-        let first_effect = effects.with_instances(|v| v.first().map(|e| e.id));
-        let first_measure = hw_sync.with_measures(|v| v.first().map(|m| m.id));
-
-        let saved_minimize_to_tray = rm
-            .settings
-            .read()
-            .get_section("MinimizeToTray")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let first_effect = snap.effects.first().map(|e| e.id);
+        let first_measure = snap.measures.first().map(|m| m.id);
 
         Self {
-            rm,
-            effects,
-            hw_sync,
-            sdk,
+            client,
+            snap,
+            last_refresh: Instant::now(),
             active_tab: Tab::Devices,
-            theme: saved_theme,
+            theme,
             selected_device: 0,
             selected_zone: None,
             picker_rgb: [88, 166, 255],
-            status_msg: "Ready".into(),
+            status_msg: "Connected to RustedColor daemon".into(),
             selected_effect_id: first_effect,
             add_effect_class: "RainbowWave".into(),
             selected_measure_id: first_measure,
             new_measure_name: "CPU Temp".into(),
             new_profile_name: "default".into(),
             autostart_cfg: crate::autostart::read_autostart_config(),
-            tray,
-            minimize_to_tray: saved_minimize_to_tray,
-            window_visible: !start_minimized,
-            allow_exit: false,
-            pending_minimize: start_minimized,
+        }
+    }
+
+    fn refresh_snapshot(&mut self) {
+        if let Ok(IpcResponse::Snapshot(s)) = self.client.call(&IpcRequest::GetSnapshot) {
+            self.snap = *s;
+            self.last_refresh = Instant::now();
+        }
+    }
+
+    fn send(&mut self, req: IpcRequest) -> Option<IpcResponse> {
+        match self.client.call(&req) {
+            Ok(resp) => {
+                match &resp {
+                    IpcResponse::Ok { message } => self.status_msg = message.clone(),
+                    IpcResponse::Err(err) => self.status_msg = err.clone(),
+                    _ => {}
+                }
+                self.refresh_snapshot();
+                Some(resp)
+            }
+            Err(e) => {
+                self.status_msg = format!("Daemon IPC error: {e}");
+                None
+            }
         }
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, theme: AppTheme) {
         self.theme = theme;
         apply_theme(ctx, theme);
-        let mut settings = self.rm.settings.write();
-        settings.set_section("RustedColorTheme", serde_json::json!(theme.as_str()));
-        let _ = settings.save();
+        let _ = self.send(IpcRequest::SetTheme {
+            theme: theme.as_str().into(),
+        });
     }
 
     fn rgb_to_egui(c: RgbColor) -> Color32 {
         Color32::from_rgb(c.r(), c.g(), c.b())
     }
 
-    fn draw_led_strip(ui: &mut egui::Ui, p: Palette, colors: &[RgbColor], height: f32) {
+    pub(crate) fn map_strip_x_to_led_idx(
+        pointer_x: f32,
+        strip_left: f32,
+        strip_width: f32,
+        led_count: usize,
+    ) -> Option<usize> {
+        if led_count == 0 || strip_width <= 0.0 {
+            return None;
+        }
+        let rel = ((pointer_x - strip_left) / strip_width).clamp(0.0, 1.0);
+        let idx = (rel * led_count as f32).floor() as usize;
+        Some(idx.min(led_count - 1))
+    }
+
+    pub(crate) fn map_matrix_cell_to_led_idx(
+        zone_start_idx: usize,
+        matrix: &MatrixMap,
+        row: usize,
+        col: usize,
+        total_leds: usize,
+    ) -> Option<usize> {
+        if matrix.height == 0 || matrix.width == 0 {
+            return None;
+        }
+        if row >= matrix.height as usize || col >= matrix.width as usize {
+            return None;
+        }
+        let cell = *matrix.map.get(row * matrix.width as usize + col)?;
+        if cell == u32::MAX {
+            return None;
+        }
+        let global = zone_start_idx.checked_add(cell as usize)?;
+        (global < total_leds).then_some(global)
+    }
+
+    fn draw_led_strip(ui: &mut egui::Ui, p: Palette, colors: &[RgbColor], height: f32) -> Option<usize> {
         let desired = Vec2::new(ui.available_width().max(140.0), height);
-        let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(8), p.canvas);
+        let inner = rect.shrink(3.0);
         if !colors.is_empty() {
-            let inner = rect.shrink(3.0);
             let n = colors.len();
             let gap = if n <= 40 { 2.0 } else { 0.0 };
             let step = inner.width() / n as f32;
@@ -171,6 +194,70 @@ impl RustedColorGui {
             Stroke::new(1.0_f32, p.border),
             egui::StrokeKind::Inside,
         );
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            return Self::map_strip_x_to_led_idx(pos.x, inner.left(), inner.width(), colors.len());
+        }
+        None
+    }
+
+    fn draw_led_matrix(
+        ui: &mut egui::Ui,
+        p: Palette,
+        zone_start_idx: usize,
+        matrix: &MatrixMap,
+        all_colors: &[RgbColor],
+    ) -> Option<usize> {
+        if matrix.width == 0 || matrix.height == 0 {
+            return None;
+        }
+        let cell_px = (ui.available_width() / matrix.width as f32).clamp(14.0, 28.0);
+        let desired = Vec2::new(cell_px * matrix.width as f32, cell_px * matrix.height as f32);
+        let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), p.canvas);
+        for row in 0..matrix.height as usize {
+            for col in 0..matrix.width as usize {
+                if let Some(led_idx) = Self::map_matrix_cell_to_led_idx(
+                    zone_start_idx,
+                    matrix,
+                    row,
+                    col,
+                    all_colors.len(),
+                ) {
+                    let x0 = rect.left() + col as f32 * cell_px + 1.5;
+                    let y0 = rect.top() + row as f32 * cell_px + 1.5;
+                    let cell_rect = egui::Rect::from_min_size(
+                        egui::pos2(x0, y0),
+                        Vec2::splat((cell_px - 3.0).max(4.0)),
+                    );
+                    painter.rect_filled(cell_rect, CornerRadius::same(3), Self::rgb_to_egui(all_colors[led_idx]));
+                    painter.rect_stroke(
+                        cell_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(0.8_f32, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let col = ((pos.x - rect.left()) / cell_px).floor() as isize;
+            let row = ((pos.y - rect.top()) / cell_px).floor() as isize;
+            if row >= 0 && col >= 0 {
+                return Self::map_matrix_cell_to_led_idx(
+                    zone_start_idx,
+                    matrix,
+                    row as usize,
+                    col as usize,
+                    all_colors.len(),
+                );
+            }
+        }
+        None
     }
 
     fn nav_button(&mut self, ui: &mut egui::Ui, p: Palette, tab: Tab, icon: &str, label: &str) {
@@ -204,25 +291,19 @@ impl RustedColorGui {
     }
 
     fn ui_devices(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let controllers = self.rm.controllers();
+        let controllers = self.snap.controllers.clone();
+        let mut pending_req: Option<IpcRequest> = None;
 
         egui::SidePanel::left("devices_list")
             .resizable(true)
             .default_width(270.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.canvas)
-                    .inner_margin(Margin::symmetric(8, 8)),
-            )
+            .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(Margin::symmetric(8, 8)))
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Detected Hardware").size(16.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if secondary_btn(ui, p, icons::REFRESH, "Rescan").clicked() {
-                            match self.rm.detect_devices() {
-                                Ok(n) => self.status_msg = format!("Detected {} device(s)", n),
-                                Err(e) => self.status_msg = format!("Detection error: {e}"),
-                            }
+                            pending_req = Some(IpcRequest::RescanDevices);
                         }
                     });
                 });
@@ -234,26 +315,17 @@ impl RustedColorGui {
                             ui.label(RichText::new("No RGB devices detected.").color(p.text_muted));
                             ui.add_space(6.0);
                             if primary_btn(ui, p, icons::PLUS, "Add Virtual Strip").clicked() {
-                                self.rm.add_controller(Box::new(VirtualController::new(
-                                    "Virtual Strip",
-                                    20,
-                                )));
+                                pending_req = Some(IpcRequest::AddVirtualStrip);
                             }
                         });
                     } else {
-                        for (idx, ctrl_arc) in controllers.iter().enumerate() {
-                            let st = ctrl_arc.lock().state().clone();
+                        for (idx, st) in controllers.iter().enumerate() {
                             let selected = self.selected_device == idx;
                             let dev_icon = icons::device_icon(st.device_type);
-
                             let frame = egui::Frame::NONE
-                                .fill(if selected {
-                                    p.accent_bg.gamma_multiply(0.16)
-                                } else {
-                                    p.card
-                                })
+                                .fill(if selected { p.accent_bg.gamma_multiply(0.16) } else { p.card })
                                 .stroke(Stroke::new(
-                                    if selected { 1.5 } else { 1.0_f32 },
+                                    if selected { 1.5_f32 } else { 1.0_f32 },
                                     if selected { p.accent } else { p.border },
                                 ))
                                 .corner_radius(CornerRadius::same(10))
@@ -271,17 +343,15 @@ impl RustedColorGui {
                                         ui.add_space(6.0);
                                         ui.vertical(|ui| {
                                             ui.label(RichText::new(&st.name).size(14.0).strong());
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} • {} LEDs",
-                                                        st.device_type,
-                                                        st.colors.len()
-                                                    ))
-                                                    .size(12.0)
-                                                    .color(p.text_muted),
-                                                );
-                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} • {} LEDs",
+                                                    st.device_type,
+                                                    st.colors.len()
+                                                ))
+                                                .size(12.0)
+                                                .color(p.text_muted),
+                                            );
                                         });
                                     });
                                 })
@@ -301,18 +371,19 @@ impl RustedColorGui {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(Margin::same(12)))
             .show_inside(ui, |ui| {
-                let Some(ctrl_arc) = controllers.get(self.selected_device) else {
+                let Some(snapshot) = controllers.get(self.selected_device) else {
                     ui.centered_and_justified(|ui| {
                         ui.label(RichText::new("Select a device to configure").size(16.0).color(p.text_muted));
                     });
                     return;
                 };
 
-                let snapshot = ctrl_arc.lock().state().clone();
+                let dev_idx = self.selected_device;
                 let dev_icon = icons::device_icon(snapshot.device_type);
+                let col = RgbColor::from_rgb(self.picker_rgb[0], self.picker_rgb[1], self.picker_rgb[2]);
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // 1. Device Hero Card
+                    // 1. Device Hero Card (click/drag to paint single LEDs)
                     card_frame(p).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(dev_icon).size(34.0).color(p.accent));
@@ -330,21 +401,35 @@ impl RustedColorGui {
                             });
                         });
                         ui.add_space(10.0);
-                        Self::draw_led_strip(ui, p, &snapshot.colors, 28.0);
+                        ui.label(RichText::new("Click or drag on LEDs to paint single LEDs:").size(12.0).color(p.text_muted));
+                        if let Some(led_idx) = Self::draw_led_strip(ui, p, &snapshot.colors, 28.0) {
+                            pending_req = Some(IpcRequest::SetSingleLed {
+                                device: dev_idx,
+                                led: led_idx,
+                                color: col,
+                            });
+                        }
+                        if let Some(z_idx) = self.selected_zone
+                            && let Some(zone) = snapshot.zones.get(z_idx)
+                            && let Some(ref mm) = zone.matrix_map
+                        {
+                            ui.add_space(8.0);
+                            if let Some(led_idx) = Self::draw_led_matrix(ui, p, zone.start_idx, mm, &snapshot.colors) {
+                                pending_req = Some(IpcRequest::SetSingleLed {
+                                    device: dev_idx,
+                                    led: led_idx,
+                                    color: col,
+                                });
+                            }
+                        }
                     });
 
                     ui.add_space(10.0);
 
                     // 2. Color & Quick Actions Card
                     card_frame(p).show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("{}  Color Control", icons::PALETTE))
-                                .size(15.0)
-                                .strong(),
-                        );
+                        ui.label(RichText::new(format!("{}  Color Control", icons::PALETTE)).size(15.0).strong());
                         ui.add_space(6.0);
-
-                        // Preset Swatches + Color Picker
                         ui.horizontal_wrapped(|ui| {
                             ui.color_edit_button_srgb(&mut self.picker_rgb);
                             ui.add_space(6.0);
@@ -354,7 +439,7 @@ impl RustedColorGui {
                                 let btn = egui::Button::new("")
                                     .fill(swatch_col)
                                     .stroke(Stroke::new(
-                                        if selected { 2.5 } else { 1.0_f32 },
+                                        if selected { 2.5_f32 } else { 1.0_f32 },
                                         if selected { p.accent } else { p.border },
                                     ))
                                     .corner_radius(CornerRadius::same(6))
@@ -364,49 +449,32 @@ impl RustedColorGui {
                                 }
                             }
                         });
-
                         ui.add_space(10.0);
-                        let col = RgbColor::from_rgb(
-                            self.picker_rgb[0],
-                            self.picker_rgb[1],
-                            self.picker_rgb[2],
-                        );
-
+                        let col = RgbColor::from_rgb(self.picker_rgb[0], self.picker_rgb[1], self.picker_rgb[2]);
                         ui.horizontal_wrapped(|ui| {
                             if primary_btn(ui, p, icons::PALETTE, "Apply to All LEDs").clicked() {
-                                self.effects.stop_all();
-                                self.hw_sync.stop_all();
-                                let mut ctrl = ctrl_arc.lock();
-                                ctrl.state_mut().set_all_leds(col);
-                                if let Err(e) = ctrl.device_update_leds() {
-                                    self.status_msg = format!("Update failed: {e}");
-                                } else {
-                                    self.status_msg = format!("Applied {} to {}", col.to_hex(), snapshot.name);
-                                }
+                                pending_req = Some(IpcRequest::SetAllLeds { device: dev_idx, color: col });
                             }
                             if let Some(z_idx) = self.selected_zone
                                 && secondary_btn(ui, p, icons::LED_STRIP, "Apply to Selected Zone").clicked()
                             {
-                                let mut ctrl = ctrl_arc.lock();
-                                if ctrl.state_mut().set_zone_leds(z_idx, col).is_ok() {
-                                    let _ = ctrl.device_update_zone_leds(z_idx);
-                                }
+                                pending_req = Some(IpcRequest::SetZoneLeds {
+                                    device: dev_idx,
+                                    zone: z_idx,
+                                    color: col,
+                                });
                             }
                             if secondary_btn(ui, p, icons::FLASH, "Direct Mode").clicked() {
-                                let _ = ctrl_arc.lock().set_custom_mode();
+                                pending_req = Some(IpcRequest::SetCustomMode { device: dev_idx });
                             }
                             if secondary_btn(ui, p, icons::SAVE, "Save to Flash").clicked() {
-                                match ctrl_arc.lock().device_save_mode() {
-                                    Ok(()) => self.status_msg = "Saved mode to device flash".into(),
-                                    Err(e) => self.status_msg = format!("Save failed: {e}"),
-                                }
+                                pending_req = Some(IpcRequest::SaveMode { device: dev_idx });
                             }
                             if danger_btn(ui, p, icons::POWER, "All Off").clicked() {
-                                self.effects.stop_all();
-                                self.hw_sync.stop_all();
-                                let mut ctrl = ctrl_arc.lock();
-                                ctrl.state_mut().set_all_leds(RgbColor::BLACK);
-                                let _ = ctrl.device_update_leds();
+                                pending_req = Some(IpcRequest::SetAllLeds {
+                                    device: dev_idx,
+                                    color: RgbColor::BLACK,
+                                });
                             }
                         });
                     });
@@ -415,13 +483,8 @@ impl RustedColorGui {
 
                     // 3. Hardware Mode Card
                     card_frame(p).show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("{}  Hardware Mode", icons::TUNE))
-                                .size(15.0)
-                                .strong(),
-                        );
+                        ui.label(RichText::new(format!("{}  Hardware Mode", icons::TUNE)).size(15.0).strong());
                         ui.add_space(6.0);
-
                         ui.horizontal(|ui| {
                             ui.label("Active Mode:");
                             let mut active = snapshot.active_mode;
@@ -436,23 +499,28 @@ impl RustedColorGui {
                                 .show_ui(ui, |ui| {
                                     for (m_idx, m) in snapshot.modes.iter().enumerate() {
                                         if ui.selectable_value(&mut active, m_idx, &m.name).changed() {
-                                            let mut ctrl = ctrl_arc.lock();
-                                            ctrl.state_mut().active_mode = active;
-                                            let _ = ctrl.device_update_mode();
+                                            pending_req = Some(IpcRequest::SetMode {
+                                                device: dev_idx,
+                                                mode_idx: active,
+                                                brightness: None,
+                                                speed: None,
+                                            });
                                         }
                                     }
                                 });
                         });
-
                         if let Some(mode) = snapshot.modes.get(snapshot.active_mode) {
                             if mode.flags.contains(ModeFlags::HAS_BRIGHTNESS) {
                                 let mut br = mode.brightness;
                                 let min = mode.brightness_min.min(mode.brightness_max);
                                 let max = mode.brightness_min.max(mode.brightness_max);
                                 if ui.add(egui::Slider::new(&mut br, min..=max).text("Brightness")).changed() {
-                                    let mut ctrl = ctrl_arc.lock();
-                                    ctrl.state_mut().modes[snapshot.active_mode].brightness = br;
-                                    let _ = ctrl.device_update_mode();
+                                    pending_req = Some(IpcRequest::SetMode {
+                                        device: dev_idx,
+                                        mode_idx: snapshot.active_mode,
+                                        brightness: Some(br),
+                                        speed: None,
+                                    });
                                 }
                             }
                             if mode.flags.contains(ModeFlags::HAS_SPEED) {
@@ -460,9 +528,12 @@ impl RustedColorGui {
                                 let min = mode.speed_min.min(mode.speed_max);
                                 let max = mode.speed_min.max(mode.speed_max);
                                 if ui.add(egui::Slider::new(&mut sp, min..=max).text("Speed")).changed() {
-                                    let mut ctrl = ctrl_arc.lock();
-                                    ctrl.state_mut().modes[snapshot.active_mode].speed = sp;
-                                    let _ = ctrl.device_update_mode();
+                                    pending_req = Some(IpcRequest::SetMode {
+                                        device: dev_idx,
+                                        mode_idx: snapshot.active_mode,
+                                        brightness: None,
+                                        speed: Some(sp),
+                                    });
                                 }
                             }
                         }
@@ -472,11 +543,7 @@ impl RustedColorGui {
 
                     // 4. Zones Card
                     card_frame(p).show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("{}  Zones & LED Counts", icons::LED_STRIP))
-                                .size(15.0)
-                                .strong(),
-                        );
+                        ui.label(RichText::new(format!("{}  Zones & LED Counts", icons::LED_STRIP)).size(15.0).strong());
                         ui.add_space(6.0);
                         for (z_idx, zone) in snapshot.zones.iter().enumerate() {
                             ui.horizontal(|ui| {
@@ -495,9 +562,12 @@ impl RustedColorGui {
                                     if ui
                                         .add(egui::Slider::new(&mut sz, zone.leds_min..=zone.leds_max).text("LEDs"))
                                         .changed()
-                                        && ctrl_arc.lock().resize_zone(z_idx, sz).is_ok()
                                     {
-                                        let _ = self.rm.save_zone_sizes();
+                                        pending_req = Some(IpcRequest::ResizeZone {
+                                            device: dev_idx,
+                                            zone: z_idx,
+                                            size: sz,
+                                        });
                                     }
                                 }
                             });
@@ -505,10 +575,15 @@ impl RustedColorGui {
                     });
                 });
             });
+
+        if let Some(req) = pending_req {
+            let _ = self.send(req);
+        }
     }
 
     fn ui_effects(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let controllers = self.rm.controllers();
+        let mut pending_req: Option<IpcRequest> = None;
+        let controllers = self.snap.controllers.clone();
 
         egui::SidePanel::left("effects_list")
             .resizable(true)
@@ -531,7 +606,9 @@ impl RustedColorGui {
                             }
                         });
                     if primary_btn(ui, p, icons::PLUS, "Add").clicked()
-                        && let Some(id) = self.effects.add_effect(&self.add_effect_class)
+                        && let Some(IpcResponse::Id { id }) = self.send(IpcRequest::AddEffect {
+                            class_name: self.add_effect_class.clone(),
+                        })
                     {
                         self.selected_effect_id = Some(id);
                     }
@@ -539,47 +616,41 @@ impl RustedColorGui {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if danger_btn(ui, p, icons::STOP, "Stop All").clicked() {
-                        self.effects.stop_all();
+                        pending_req = Some(IpcRequest::StopAllEffects);
                     }
                     if secondary_btn(ui, p, icons::SAVE, "Save").clicked() {
-                        match self.effects.save_settings() {
-                            Ok(()) => self.status_msg = "Saved Effects settings".into(),
-                            Err(e) => self.status_msg = format!("Save failed: {e}"),
-                        }
+                        pending_req = Some(IpcRequest::SaveEffects);
                     }
                 });
                 ui.add_space(8.0);
 
-                let list: Vec<(u64, String, String, bool)> = self.effects.with_instances(|v| {
-                    v.iter()
-                        .map(|e| (e.id, e.custom_name.clone(), e.class_name.clone(), e.running))
-                        .collect()
-                });
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (id, name, class_name, running) in list {
-                        let sel = self.selected_effect_id == Some(id);
+                    for e in &self.snap.effects {
+                        let sel = self.selected_effect_id == Some(e.id);
                         let frame = egui::Frame::NONE
                             .fill(if sel { p.accent_bg.gamma_multiply(0.16) } else { p.card })
-                            .stroke(Stroke::new(if sel { 1.5 } else { 1.0_f32 }, if sel { p.accent } else { p.border }))
+                            .stroke(Stroke::new(
+                                if sel { 1.5_f32 } else { 1.0_f32 },
+                                if sel { p.accent } else { p.border },
+                            ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(10));
                         let resp = frame
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let dot = if running { icons::PLAY } else { icons::STOP };
-                                    let dot_col = if running { p.success } else { p.text_muted };
-                                    ui.label(RichText::new(dot).size(16.0).color(dot_col));
+                                    let dot = if e.running { icons::PLAY } else { icons::STOP };
+                                    ui.label(RichText::new(dot).size(16.0).color(if e.running { p.success } else { p.text_muted }));
                                     ui.vertical(|ui| {
-                                        ui.label(RichText::new(&name).size(13.5).strong());
-                                        ui.label(RichText::new(&class_name).size(11.5).color(p.text_muted));
+                                        ui.label(RichText::new(&e.custom_name).size(13.5).strong());
+                                        ui.label(RichText::new(&e.class_name).size(11.5).color(p.text_muted));
                                     });
                                 });
                             })
                             .response
                             .interact(egui::Sense::click());
                         if resp.clicked() {
-                            self.selected_effect_id = Some(id);
+                            self.selected_effect_id = Some(e.id);
                         }
                         ui.add_space(5.0);
                     }
@@ -591,132 +662,153 @@ impl RustedColorGui {
             .show_inside(ui, |ui| {
                 let Some(sel_id) = self.selected_effect_id else {
                     ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new("Select or add an effect from the 54 built-in effects").size(15.0).color(p.text_muted));
+                        ui.label(RichText::new("Select or add an effect").size(15.0).color(p.text_muted));
                     });
                     return;
                 };
-
-                let mut delete_me = false;
-                let mut toggle_run: Option<bool> = None;
+                let Some(mut inst) = self.snap.effects.iter().find(|e| e.id == sel_id).cloned() else {
+                    return;
+                };
+                let mut changed = false;
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.effects.with_instances(|instances| {
-                        let Some(inst) = instances.iter_mut().find(|e| e.id == sel_id) else {
-                            return;
-                        };
-
-                        card_frame(p).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.text_edit_singleline(&mut inst.custom_name);
-                                pill_badge(ui, p.pill_bg, p.accent, &inst.class_name);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if danger_btn(ui, p, icons::DELETE, "Delete").clicked() {
-                                        delete_me = true;
-                                    }
-                                    if inst.running {
-                                        if danger_btn(ui, p, icons::STOP, "Stop").clicked() {
-                                            toggle_run = Some(false);
-                                        }
-                                    } else if success_btn(ui, p, icons::PLAY, "Start").clicked() {
-                                        toggle_run = Some(true);
-                                    }
-                                });
-                            });
-                            ui.add_space(8.0);
-                            Self::draw_led_strip(ui, p, &inst.preview, 32.0);
-                        });
-
-                        ui.add_space(10.0);
-
-                        card_frame(p).show(ui, |ui| {
-                            ui.label(RichText::new(format!("{}  Parameters", icons::TUNE)).size(15.0).strong());
-                            ui.add_space(6.0);
-                            ui.add(egui::Slider::new(&mut inst.params.fps, 1..=120).text("FPS"));
-                            ui.add(egui::Slider::new(&mut inst.params.speed, 1..=200).text("Speed"));
-                            if let Some(lbl) = inst.slider2_label() {
-                                ui.add(egui::Slider::new(&mut inst.params.slider2_val, 1..=100).text(lbl));
+                    card_frame(p).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.text_edit_singleline(&mut inst.custom_name).changed() {
+                                changed = true;
                             }
-                            ui.add(egui::Slider::new(&mut inst.params.brightness, 0..=100).text("Brightness %"));
-                            ui.add(egui::Slider::new(&mut inst.params.temperature, -100..=100).text("Temperature"));
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut inst.params.random_colors, "Random Colors");
-                                ui.checkbox(&mut inst.params.auto_start, "Auto Start");
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Palette:");
-                                for c in &mut inst.params.user_colors {
-                                    let mut rgb = [c.r(), c.g(), c.b()];
-                                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                        *c = RgbColor::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            pill_badge(ui, p.pill_bg, p.accent, &inst.class_name);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if danger_btn(ui, p, icons::DELETE, "Delete").clicked() {
+                                    pending_req = Some(IpcRequest::RemoveEffect { id: sel_id });
+                                    self.selected_effect_id = None;
+                                }
+                                if inst.running {
+                                    if danger_btn(ui, p, icons::STOP, "Stop").clicked() {
+                                        pending_req = Some(IpcRequest::SetEffectRunning { id: sel_id, running: false });
                                     }
-                                }
-                                if secondary_btn(ui, p, icons::PLUS, "").clicked() {
-                                    inst.params.user_colors.push(RgbColor::WHITE);
-                                }
-                                if inst.params.user_colors.len() > 1 && secondary_btn(ui, p, icons::DELETE, "").clicked() {
-                                    inst.params.user_colors.pop();
+                                } else if success_btn(ui, p, icons::PLAY, "Start").clicked() {
+                                    pending_req = Some(IpcRequest::SetEffectRunning { id: sel_id, running: true });
                                 }
                             });
                         });
+                        ui.add_space(8.0);
+                        Self::draw_led_strip(ui, p, &inst.preview, 32.0);
+                    });
 
-                        ui.add_space(10.0);
+                    ui.add_space(10.0);
 
-                        card_frame(p).show(ui, |ui| {
-                            ui.label(RichText::new(format!("{}  Target Zones", icons::DEVICES)).size(15.0).strong());
-                            ui.checkbox(&mut inst.select_all, "Apply to All Controller Zones");
-                            if !inst.select_all {
-                                for ctrl_arc in &controllers {
-                                    let st = ctrl_arc.lock().state().clone();
-                                    let icon = icons::device_icon(st.device_type);
-                                    for (z_idx, zone) in st.zones.iter().enumerate() {
-                                        let existing = inst
-                                            .targets
-                                            .iter()
-                                            .position(|t| t.controller_name == st.name && t.zone_idx == z_idx);
-                                        let mut checked = existing.is_some();
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .checkbox(&mut checked, format!("{} {} :: {}", icon, st.name, zone.name))
-                                                .changed()
-                                            {
-                                                if checked {
-                                                    inst.targets.push(ZoneTarget {
-                                                        controller_name: st.name.clone(),
-                                                        zone_idx: z_idx,
-                                                        reverse: false,
-                                                    });
-                                                } else if let Some(pos) = existing {
-                                                    inst.targets.remove(pos);
-                                                }
-                                            }
-                                            if let Some(pos) = existing {
-                                                ui.checkbox(&mut inst.targets[pos].reverse, "Reverse");
-                                            }
-                                        });
-                                    }
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(RichText::new(format!("{}  Parameters", icons::TUNE)).size(15.0).strong());
+                        ui.add_space(6.0);
+                        changed |= ui.add(egui::Slider::new(&mut inst.params.fps, 1..=120).text("FPS")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut inst.params.speed, 1..=200).text("Speed")).changed();
+                        if let Some(ref lbl) = inst.slider2_label {
+                            changed |= ui.add(egui::Slider::new(&mut inst.params.slider2_val, 1..=100).text(lbl)).changed();
+                        }
+                        changed |= ui.add(egui::Slider::new(&mut inst.params.brightness, 0..=100).text("Brightness %")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut inst.params.temperature, -100..=100).text("Temperature")).changed();
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut inst.params.random_colors, "Random Colors").changed();
+                            changed |= ui.checkbox(&mut inst.params.auto_start, "Auto Start").changed();
+                        });
+                        if inst.class_name == "GifPlayer" {
+                            ui.horizontal(|ui| {
+                                ui.label("GIF File:");
+                                let mut path_str = inst
+                                    .params
+                                    .gif_path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                if ui.text_edit_singleline(&mut path_str).changed() {
+                                    inst.params.gif_path = if path_str.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(std::path::PathBuf::from(path_str.trim()))
+                                    };
+                                    changed = true;
                                 }
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Palette:");
+                            for c in &mut inst.params.user_colors {
+                                let mut rgb = [c.r(), c.g(), c.b()];
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    *c = RgbColor::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    changed = true;
+                                }
+                            }
+                            if secondary_btn(ui, p, icons::PLUS, "").clicked() {
+                                inst.params.user_colors.push(RgbColor::WHITE);
+                                changed = true;
+                            }
+                            if inst.params.user_colors.len() > 1 && secondary_btn(ui, p, icons::DELETE, "").clicked() {
+                                inst.params.user_colors.pop();
+                                changed = true;
                             }
                         });
                     });
+
+                    ui.add_space(10.0);
+
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(RichText::new(format!("{}  Target Zones", icons::DEVICES)).size(15.0).strong());
+                        changed |= ui.checkbox(&mut inst.select_all, "Apply to All Controller Zones").changed();
+                        if !inst.select_all {
+                            for st in &controllers {
+                                let icon = icons::device_icon(st.device_type);
+                                for (z_idx, zone) in st.zones.iter().enumerate() {
+                                    let existing = inst
+                                        .targets
+                                        .iter()
+                                        .position(|t| t.controller_name == st.name && t.zone_idx == z_idx);
+                                    let mut checked = existing.is_some();
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, format!("{} {} :: {}", icon, st.name, zone.name)).changed() {
+                                            if checked {
+                                                inst.targets.push(ZoneTarget {
+                                                    controller_name: st.name.clone(),
+                                                    zone_idx: z_idx,
+                                                    reverse: false,
+                                                });
+                                            } else if let Some(pos) = existing {
+                                                inst.targets.remove(pos);
+                                            }
+                                            changed = true;
+                                        }
+                                        if let Some(pos) = existing {
+                                            changed |= ui.checkbox(&mut inst.targets[pos].reverse, "Reverse").changed();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    });
                 });
 
-                if let Some(run) = toggle_run {
-                    if run {
-                        self.hw_sync.stop_all();
-                    }
-                    self.effects.set_running(sel_id, run);
-                }
-                if delete_me {
-                    self.effects.remove_effect(sel_id);
-                    self.selected_effect_id = None;
+                if changed && pending_req.is_none() {
+                    pending_req = Some(IpcRequest::UpdateEffect {
+                        id: inst.id,
+                        custom_name: inst.custom_name,
+                        select_all: inst.select_all,
+                        params: inst.params,
+                        targets: inst.targets,
+                    });
                 }
             });
+
+        if let Some(req) = pending_req {
+            let _ = self.send(req);
+        }
     }
 
     fn ui_hardware_sync(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let controllers = self.rm.controllers();
-        let hw_devices = self.hw_sync.devices().to_vec();
+        let mut pending_req: Option<IpcRequest> = None;
+        let controllers = self.snap.controllers.clone();
+        let hw_devices = self.snap.hw_devices.clone();
 
         egui::SidePanel::left("hwsync_list")
             .resizable(true)
@@ -727,54 +819,52 @@ impl RustedColorGui {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.new_measure_name).desired_width(145.0));
-                    if primary_btn(ui, p, icons::PLUS, "Add").clicked() {
-                        let id = self.hw_sync.add_measure(self.new_measure_name.clone());
+                    if primary_btn(ui, p, icons::PLUS, "Add").clicked()
+                        && let Some(IpcResponse::Id { id }) = self.send(IpcRequest::AddMeasure {
+                            name: self.new_measure_name.clone(),
+                        })
+                    {
                         self.selected_measure_id = Some(id);
                     }
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if danger_btn(ui, p, icons::STOP, "Stop All").clicked() {
-                        self.hw_sync.stop_all();
+                        pending_req = Some(IpcRequest::StopAllMeasures);
                     }
                     if secondary_btn(ui, p, icons::SAVE, "Save").clicked() {
-                        match self.hw_sync.save_settings() {
-                            Ok(()) => self.status_msg = "Saved MeasureSettings.json".into(),
-                            Err(e) => self.status_msg = format!("Save failed: {e}"),
-                        }
+                        pending_req = Some(IpcRequest::SaveMeasures);
                     }
                 });
                 ui.add_space(8.0);
 
-                let list: Vec<(u64, String, bool, f64, RgbColor)> = self.hw_sync.with_measures(|v| {
-                    v.iter()
-                        .map(|m| (m.id, m.name.clone(), m.running, m.current_value, m.current_color))
-                        .collect()
-                });
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (id, name, running, val, col) in list {
-                        let sel = self.selected_measure_id == Some(id);
+                    for m in &self.snap.measures {
+                        let sel = self.selected_measure_id == Some(m.id);
                         let frame = egui::Frame::NONE
                             .fill(if sel { p.accent_bg.gamma_multiply(0.16) } else { p.card })
-                            .stroke(Stroke::new(if sel { 1.5 } else { 1.0_f32 }, if sel { p.accent } else { p.border }))
+                            .stroke(Stroke::new(
+                                if sel { 1.5_f32 } else { 1.0_f32 },
+                                if sel { p.accent } else { p.border },
+                            ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(10));
                         let resp = frame
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let dot = if running { icons::PLAY } else { icons::STOP };
-                                    ui.label(RichText::new(dot).size(15.0).color(if running { p.success } else { p.text_muted }));
-                                    ui.label(RichText::new(&name).size(13.5).strong());
+                                    let dot = if m.running { icons::PLAY } else { icons::STOP };
+                                    ui.label(RichText::new(dot).size(15.0).color(if m.running { p.success } else { p.text_muted }));
+                                    ui.label(RichText::new(&m.name).size(13.5).strong());
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        pill_badge(ui, p.pill_bg, Self::rgb_to_egui(col), &format!("{:.1}", val));
+                                        pill_badge(ui, p.pill_bg, Self::rgb_to_egui(m.current_color), &format!("{:.1}", m.current_value));
                                     });
                                 });
                             })
                             .response
                             .interact(egui::Sense::click());
                         if resp.clicked() {
-                            self.selected_measure_id = Some(id);
+                            self.selected_measure_id = Some(m.id);
                         }
                         ui.add_space(5.0);
                     }
@@ -790,195 +880,193 @@ impl RustedColorGui {
                     });
                     return;
                 };
+                let Some(mut m) = self.snap.measures.iter().find(|m| m.id == sel_id).cloned() else {
+                    return;
+                };
+                let mut changed = false;
 
-                let mut delete_me = false;
-                let mut toggle_run: Option<bool> = None;
+                let unit = hw_devices
+                    .get(m.hardware_idx)
+                    .and_then(|d| d.features.get(m.feature_idx))
+                    .map(|f| f.unit.as_str())
+                    .unwrap_or("");
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.hw_sync.with_measures(|measures| {
-                        let Some(m) = measures.iter_mut().find(|m| m.id == sel_id) else {
-                            return;
-                        };
-
-                        let unit = hw_devices
-                            .get(m.hardware_idx)
-                            .and_then(|d| d.features.get(m.feature_idx))
-                            .map(|f| f.unit.as_str())
-                            .unwrap_or("");
-
-                        card_frame(p).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.text_edit_singleline(&mut m.name);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if danger_btn(ui, p, icons::DELETE, "Delete").clicked() {
-                                        delete_me = true;
+                    card_frame(p).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            changed |= ui.text_edit_singleline(&mut m.name).changed();
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if danger_btn(ui, p, icons::DELETE, "Delete").clicked() {
+                                    pending_req = Some(IpcRequest::RemoveMeasure { id: sel_id });
+                                    self.selected_measure_id = None;
+                                }
+                                if m.running {
+                                    if danger_btn(ui, p, icons::STOP, "Stop").clicked() {
+                                        pending_req = Some(IpcRequest::SetMeasureRunning { id: sel_id, running: false });
                                     }
-                                    if m.running {
-                                        if danger_btn(ui, p, icons::STOP, "Stop").clicked() {
-                                            toggle_run = Some(false);
+                                } else if success_btn(ui, p, icons::PLAY, "Start").clicked() {
+                                    pending_req = Some(IpcRequest::SetMeasureRunning { id: sel_id, running: true });
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{:.1} {}", m.current_value, unit)).size(26.0).strong().color(p.accent));
+                            ui.label(RichText::new(format!("(smoothed {:.1} {})", m.smoothed_value, unit)).size(13.0).color(p.text_muted));
+                        });
+                        ui.add_space(6.0);
+                        Self::draw_led_strip(ui, p, &vec![m.current_color; 20], 22.0);
+                    });
+
+                    ui.add_space(10.0);
+
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(RichText::new(format!("{}  Sensor Source", icons::SINE_WAVE)).size(15.0).strong());
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Hardware:");
+                            let hw_name = hw_devices.get(m.hardware_idx).map(|d| d.name.as_str()).unwrap_or("None");
+                            egui::ComboBox::from_id_salt("hw_dev_combo")
+                                .selected_text(hw_name)
+                                .show_ui(ui, |ui| {
+                                    for (i, d) in hw_devices.iter().enumerate() {
+                                        if ui.selectable_value(&mut m.hardware_idx, i, &d.name).changed() {
+                                            m.feature_idx = 0;
+                                            changed = true;
                                         }
-                                    } else if success_btn(ui, p, icons::PLAY, "Start").clicked() {
-                                        toggle_run = Some(true);
                                     }
                                 });
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.1} {}", m.current_value, unit))
-                                        .size(26.0)
-                                        .strong()
-                                        .color(p.accent),
-                                );
-                                ui.label(
-                                    RichText::new(format!("(smoothed {:.1} {})", m.smoothed_value, unit))
-                                        .size(13.0)
-                                        .color(p.text_muted),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            Self::draw_led_strip(ui, p, &vec![m.current_color; 20], 22.0);
+                            ui.label("Sensor:");
+                            let feat_name = hw_devices
+                                .get(m.hardware_idx)
+                                .and_then(|d| d.features.get(m.feature_idx))
+                                .map(|f| f.name.as_str())
+                                .unwrap_or("None");
+                            egui::ComboBox::from_id_salt("hw_feat_combo")
+                                .selected_text(feat_name)
+                                .show_ui(ui, |ui| {
+                                    if let Some(dev) = hw_devices.get(m.hardware_idx) {
+                                        for (fi, f) in dev.features.iter().enumerate() {
+                                            changed |= ui.selectable_value(&mut m.feature_idx, fi, &f.name).changed();
+                                        }
+                                    }
+                                });
                         });
+                        changed |= ui.add(egui::Slider::new(&mut m.refresh_interval_ms, 50..=5000).text("Poll Interval (ms)")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut m.fps, 1..=60).text("FPS")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut m.brightness, 0..=100).text("Brightness %")).changed();
+                        changed |= ui.checkbox(&mut m.auto_start, "Auto Start").changed();
+                    });
 
-                        ui.add_space(10.0);
+                    ui.add_space(10.0);
 
-                        card_frame(p).show(ui, |ui| {
-                            ui.label(RichText::new(format!("{}  Sensor Source", icons::SINE_WAVE)).size(15.0).strong());
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Hardware:");
-                                let hw_name = hw_devices.get(m.hardware_idx).map(|d| d.name.as_str()).unwrap_or("None");
-                                egui::ComboBox::from_id_salt("hw_dev_combo")
-                                    .selected_text(hw_name)
-                                    .show_ui(ui, |ui| {
-                                        for (i, d) in hw_devices.iter().enumerate() {
-                                            if ui.selectable_value(&mut m.hardware_idx, i, &d.name).changed() {
-                                                m.feature_idx = 0;
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(RichText::new(format!("{}  Color Gradient Stops", icons::PALETTE)).size(15.0).strong());
+                        ui.add_space(6.0);
+                        let min_v = m.measure_color.min_value();
+                        let max_v = m.measure_color.max_value();
+                        let grad_preview: Vec<RgbColor> = (0..32)
+                            .map(|i| m.measure_color.sample(min_v + (max_v - min_v) * (i as f64 / 31.0)))
+                            .collect();
+                        Self::draw_led_strip(ui, p, &grad_preview, 20.0);
+                        ui.add_space(6.0);
+
+                        let stops_len = m.measure_color.stops.len();
+                        let mut remove_stop = None;
+                        for (si, stop) in m.measure_color.stops.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                changed |= ui.add(egui::DragValue::new(&mut stop.value).speed(0.5).prefix("Val: ")).changed();
+                                let mut rgb = [stop.color.r(), stop.color.g(), stop.color.b()];
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    stop.color = RgbColor::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    changed = true;
+                                }
+                                if stops_len > 2 && secondary_btn(ui, p, icons::DELETE, "").clicked() {
+                                    remove_stop = Some(si);
+                                }
+                            });
+                        }
+                        if let Some(si) = remove_stop {
+                            m.measure_color.stops.remove(si);
+                            changed = true;
+                        }
+                        if secondary_btn(ui, p, icons::PLUS, "Add Color Stop").clicked() {
+                            let next_val = m.measure_color.max_value() + 10.0;
+                            m.measure_color.stops.push(ColorStop {
+                                value: if next_val.is_finite() { next_val } else { 100.0 },
+                                color: RgbColor::RED,
+                            });
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(RichText::new(format!("{}  Target Zones", icons::DEVICES)).size(15.0).strong());
+                        changed |= ui.checkbox(&mut m.select_all, "Apply to All Controller Zones").changed();
+                        if !m.select_all {
+                            for st in &controllers {
+                                let icon = icons::device_icon(st.device_type);
+                                for (z_idx, zone) in st.zones.iter().enumerate() {
+                                    let existing = m
+                                        .targets
+                                        .iter()
+                                        .position(|t| t.controller_name == st.name && t.zone_idx == z_idx);
+                                    let mut checked = existing.is_some();
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, format!("{} {} :: {}", icon, st.name, zone.name)).changed() {
+                                            if checked {
+                                                m.targets.push(SyncZoneTarget {
+                                                    controller_name: st.name.clone(),
+                                                    zone_idx: z_idx,
+                                                    is_percentage_fill: false,
+                                                    brightness: 100,
+                                                    reverse: false,
+                                                });
+                                            } else if let Some(pos) = existing {
+                                                m.targets.remove(pos);
                                             }
+                                            changed = true;
+                                        }
+                                        if let Some(pos) = existing {
+                                            changed |= ui.checkbox(&mut m.targets[pos].is_percentage_fill, "% Fill").changed();
+                                            changed |= ui.checkbox(&mut m.targets[pos].reverse, "Reverse").changed();
                                         }
                                     });
-                                ui.label("Sensor:");
-                                let feat_name = hw_devices
-                                    .get(m.hardware_idx)
-                                    .and_then(|d| d.features.get(m.feature_idx))
-                                    .map(|f| f.name.as_str())
-                                    .unwrap_or("None");
-                                egui::ComboBox::from_id_salt("hw_feat_combo")
-                                    .selected_text(feat_name)
-                                    .show_ui(ui, |ui| {
-                                        if let Some(dev) = hw_devices.get(m.hardware_idx) {
-                                            for (fi, f) in dev.features.iter().enumerate() {
-                                                ui.selectable_value(&mut m.feature_idx, fi, &f.name);
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.add(egui::Slider::new(&mut m.refresh_interval_ms, 50..=5000).text("Poll Interval (ms)"));
-                            ui.add(egui::Slider::new(&mut m.fps, 1..=60).text("FPS"));
-                            ui.add(egui::Slider::new(&mut m.brightness, 0..=100).text("Brightness %"));
-                            ui.checkbox(&mut m.auto_start, "Auto Start");
-                        });
-
-                        ui.add_space(10.0);
-
-                        card_frame(p).show(ui, |ui| {
-                            ui.label(RichText::new(format!("{}  Color Gradient Stops", icons::PALETTE)).size(15.0).strong());
-                            ui.add_space(6.0);
-                            let min_v = m.measure_color.min_value();
-                            let max_v = m.measure_color.max_value();
-                            let grad_preview: Vec<RgbColor> = (0..32)
-                                .map(|i| {
-                                    let t = i as f64 / 31.0;
-                                    m.measure_color.sample(min_v + (max_v - min_v) * t)
-                                })
-                                .collect();
-                            Self::draw_led_strip(ui, p, &grad_preview, 20.0);
-                            ui.add_space(6.0);
-
-                            let stops_len = m.measure_color.stops.len();
-                            let mut remove_stop = None;
-                            for (si, stop) in m.measure_color.stops.iter_mut().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::DragValue::new(&mut stop.value).speed(0.5).prefix("Val: "));
-                                    let mut rgb = [stop.color.r(), stop.color.g(), stop.color.b()];
-                                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                        stop.color = RgbColor::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                    }
-                                    if stops_len > 2 && secondary_btn(ui, p, icons::DELETE, "").clicked() {
-                                        remove_stop = Some(si);
-                                    }
-                                });
-                            }
-                            if let Some(si) = remove_stop {
-                                m.measure_color.stops.remove(si);
-                            }
-                            if secondary_btn(ui, p, icons::PLUS, "Add Color Stop").clicked() {
-                                let next_val = m.measure_color.max_value() + 10.0;
-                                m.measure_color.stops.push(ColorStop {
-                                    value: if next_val.is_finite() { next_val } else { 100.0 },
-                                    color: RgbColor::RED,
-                                });
-                            }
-                        });
-
-                        ui.add_space(10.0);
-
-                        card_frame(p).show(ui, |ui| {
-                            ui.label(RichText::new(format!("{}  Target Zones", icons::DEVICES)).size(15.0).strong());
-                            ui.checkbox(&mut m.select_all, "Apply to All Controller Zones");
-                            if !m.select_all {
-                                for ctrl_arc in &controllers {
-                                    let st = ctrl_arc.lock().state().clone();
-                                    let icon = icons::device_icon(st.device_type);
-                                    for (z_idx, zone) in st.zones.iter().enumerate() {
-                                        let existing = m
-                                            .targets
-                                            .iter()
-                                            .position(|t| t.controller_name == st.name && t.zone_idx == z_idx);
-                                        let mut checked = existing.is_some();
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .checkbox(&mut checked, format!("{} {} :: {}", icon, st.name, zone.name))
-                                                .changed()
-                                            {
-                                                if checked {
-                                                    m.targets.push(SyncZoneTarget {
-                                                        controller_name: st.name.clone(),
-                                                        zone_idx: z_idx,
-                                                        is_percentage_fill: false,
-                                                        brightness: 100,
-                                                        reverse: false,
-                                                    });
-                                                } else if let Some(pos) = existing {
-                                                    m.targets.remove(pos);
-                                                }
-                                            }
-                                            if let Some(pos) = existing {
-                                                ui.checkbox(&mut m.targets[pos].is_percentage_fill, "% Fill");
-                                                ui.checkbox(&mut m.targets[pos].reverse, "Reverse");
-                                            }
-                                        });
-                                    }
                                 }
                             }
-                        });
+                        }
                     });
                 });
 
-                if let Some(run) = toggle_run {
-                    if run {
-                        self.effects.stop_all();
-                    }
-                    self.hw_sync.set_running(sel_id, run);
-                }
-                if delete_me {
-                    self.hw_sync.remove_measure(sel_id);
-                    self.selected_measure_id = None;
+                if changed && pending_req.is_none() {
+                    pending_req = Some(IpcRequest::UpdateMeasure {
+                        id: m.id,
+                        name: m.name,
+                        hardware_idx: m.hardware_idx,
+                        feature_idx: m.feature_idx,
+                        refresh_interval_ms: m.refresh_interval_ms,
+                        fps: m.fps,
+                        brightness: m.brightness,
+                        auto_start: m.auto_start,
+                        select_all: m.select_all,
+                        measure_color: m.measure_color,
+                        targets: m.targets,
+                    });
                 }
             });
+
+        if let Some(req) = pending_req {
+            let _ = self.send(req);
+        }
     }
 
     fn ui_profiles(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let mut pending_req: Option<IpcRequest> = None;
+        let profiles = self.snap.profiles.clone();
+        let startup = self.snap.startup_profile.clone();
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             card_frame(p).show(ui, |ui| {
                 ui.label(RichText::new(format!("{}  Save Current Profile", icons::FOLDER_STAR)).size(16.0).strong());
@@ -986,11 +1074,9 @@ impl RustedColorGui {
                 ui.horizontal(|ui| {
                     ui.text_edit_singleline(&mut self.new_profile_name);
                     if primary_btn(ui, p, icons::SAVE, "Save Profile").clicked() {
-                        let ctrls = self.rm.controllers();
-                        match self.rm.profiles.write().save_profile(&self.new_profile_name, &ctrls) {
-                            Ok(path) => self.status_msg = format!("Saved profile to {}", path.display()),
-                            Err(e) => self.status_msg = format!("Save failed: {e}"),
-                        }
+                        pending_req = Some(IpcRequest::SaveProfile {
+                            name: self.new_profile_name.clone(),
+                        });
                     }
                 });
             });
@@ -998,25 +1084,41 @@ impl RustedColorGui {
             ui.add_space(10.0);
 
             card_frame(p).show(ui, |ui| {
+                ui.label(RichText::new("Startup Profile").size(16.0).strong());
+                ui.add_space(4.0);
+                let mut selected = startup.clone().unwrap_or_default();
+                let label = if selected.is_empty() { "(None)" } else { selected.as_str() };
+                egui::ComboBox::from_id_salt("startup_profile_combo")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut selected, String::new(), "(None)").changed() {
+                            pending_req = Some(IpcRequest::SetStartupProfile { name: None });
+                        }
+                        for prof in &profiles {
+                            if ui.selectable_value(&mut selected, prof.clone(), prof).changed() {
+                                pending_req = Some(IpcRequest::SetStartupProfile { name: Some(prof.clone()) });
+                            }
+                        }
+                    });
+            });
+
+            ui.add_space(10.0);
+
+            card_frame(p).show(ui, |ui| {
                 ui.label(RichText::new("Saved Profiles").size(16.0).strong());
                 ui.add_space(6.0);
-                let profiles = self.rm.profiles.read().list_profiles();
                 if profiles.is_empty() {
                     ui.label(RichText::new("No saved profiles yet.").color(p.text_muted));
                 } else {
-                    for name in profiles {
+                    for name in &profiles {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{}  {}", icons::FOLDER_STAR, name)).size(14.5).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if danger_btn(ui, p, icons::DELETE, "Delete").clicked() {
-                                    let _ = self.rm.profiles.write().delete_profile(&name);
+                                    pending_req = Some(IpcRequest::DeleteProfile { name: name.clone() });
                                 }
                                 if success_btn(ui, p, icons::PLAY, "Load").clicked() {
-                                    let ctrls = self.rm.controllers();
-                                    match self.rm.profiles.write().load_profile(&name, &ctrls) {
-                                        Ok(()) => self.status_msg = format!("Loaded profile '{}'", name),
-                                        Err(e) => self.status_msg = format!("Load failed: {e}"),
-                                    }
+                                    pending_req = Some(IpcRequest::LoadProfile { name: name.clone() });
                                 }
                             });
                         });
@@ -1025,9 +1127,15 @@ impl RustedColorGui {
                 }
             });
         });
+
+        if let Some(req) = pending_req {
+            let _ = self.send(req);
+        }
     }
 
     fn ui_sdk_server(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let mut pending_req: Option<IpcRequest> = None;
+
         card_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icons::SERVER_NETWORK).size(28.0).color(p.accent));
@@ -1036,24 +1144,22 @@ impl RustedColorGui {
                     ui.label(
                         RichText::new(format!(
                             "Endpoint {}:{} • Protocol v{}",
-                            self.sdk.host(),
-                            self.sdk.port(),
+                            self.snap.sdk_host,
+                            self.snap.sdk_port,
                             rustedcolor_sdk::OPENRGB_SDK_PROTOCOL_VERSION
                         ))
                         .color(p.text_muted),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.sdk.is_running() {
+                    if self.snap.sdk_running {
                         if danger_btn(ui, p, icons::STOP, "Stop Server").clicked() {
-                            self.sdk.stop();
+                            pending_req = Some(IpcRequest::StopSdk);
                         }
                         pill_badge(ui, p.success_bg.gamma_multiply(0.25), p.success, "RUNNING");
                     } else {
-                        if success_btn(ui, p, icons::PLAY, "Start Server").clicked()
-                            && let Err(e) = self.sdk.start()
-                        {
-                            self.status_msg = format!("SDK start error: {e}");
+                        if success_btn(ui, p, icons::PLAY, "Start Server").clicked() {
+                            pending_req = Some(IpcRequest::StartSdk);
                         }
                         pill_badge(ui, p.pill_bg, p.text_muted, "STOPPED");
                     }
@@ -1066,24 +1172,30 @@ impl RustedColorGui {
         card_frame(p).show(ui, |ui| {
             ui.label(RichText::new("Connected SDK Clients").size(15.0).strong());
             ui.add_space(6.0);
-            let clients = self.sdk.clients();
-            if clients.is_empty() {
+            if self.snap.sdk_clients.is_empty() {
                 ui.label(RichText::new("No external SDK clients connected.").color(p.text_muted));
             } else {
-                for c in clients {
+                for c in &self.snap.sdk_clients {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&c.name).strong());
-                        pill_badge(ui, p.pill_bg, p.text_muted, &c.addr.to_string());
+                        pill_badge(ui, p.pill_bg, p.text_muted, &c.addr);
                         pill_badge(ui, p.pill_bg, p.accent, &format!("v{}", c.protocol_version));
                     });
                 }
             }
         });
+
+        if let Some(req) = pending_req {
+            let _ = self.send(req);
+        }
     }
 
     fn ui_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
+        let mut pending_req: Option<IpcRequest> = None;
+        let profiles = self.snap.profiles.clone();
+        let mut minimize_to_tray = self.snap.minimize_to_tray;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Appearance / Theme card
             card_frame(p).show(ui, |ui| {
                 ui.label(RichText::new(format!("{}  Appearance", icons::PALETTE)).size(16.0).strong());
                 ui.add_space(8.0);
@@ -1113,12 +1225,11 @@ impl RustedColorGui {
 
             ui.add_space(10.0);
 
-            // System & Autostart card
             card_frame(p).show(ui, |ui| {
                 let active_on_disk = crate::autostart::is_autostart_enabled();
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{}  Autostart & Startup Options", icons::COG))
+                        RichText::new(format!("{}  Autostart & Tray Options", icons::COG))
                             .size(16.0)
                             .strong(),
                     );
@@ -1138,21 +1249,14 @@ impl RustedColorGui {
                 );
                 ui.add_space(6.0);
 
-                ui.checkbox(
-                    &mut self.autostart_cfg.enabled,
-                    "Launch automatically on login (XDG Autostart)",
-                );
+                ui.checkbox(&mut self.autostart_cfg.enabled, "Launch automatically on login (XDG Autostart)");
                 if ui
-                    .checkbox(
-                        &mut self.minimize_to_tray,
-                        "Minimize to system tray instead of closing",
-                    )
+                    .checkbox(&mut minimize_to_tray, "Close / minimize to system tray (native Wayland daemon)")
                     .changed()
                 {
-                    let mut settings = self.rm.settings.write();
-                    settings.set_section("MinimizeToTray", serde_json::json!(self.minimize_to_tray));
-                    let _ = settings.save();
+                    pending_req = Some(IpcRequest::SetMinimizeToTray { enabled: minimize_to_tray });
                 }
+
                 ui.add_enabled_ui(self.autostart_cfg.enabled, |ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.autostart_cfg.start_minimized, "Start Minimized");
@@ -1165,8 +1269,6 @@ impl RustedColorGui {
                             );
                         }
                     });
-
-                    let profiles = self.rm.profiles.read().list_profiles();
                     ui.horizontal(|ui| {
                         ui.label("Load Profile:");
                         let sel_text = if self.autostart_cfg.profile.is_empty() {
@@ -1183,7 +1285,6 @@ impl RustedColorGui {
                                 }
                             });
                     });
-
                     ui.horizontal(|ui| {
                         ui.label("Extra Args:");
                         ui.text_edit_singleline(&mut self.autostart_cfg.extra_args);
@@ -1233,72 +1334,43 @@ impl RustedColorGui {
 
             ui.add_space(10.0);
 
-            // Diagnostics card
             card_frame(p).show(ui, |ui| {
                 ui.label(RichText::new(format!("{}  Diagnostics & Testing", icons::CHIP)).size(16.0).strong());
                 ui.add_space(6.0);
-                let cfg_dir = self.rm.settings.read().config_dir().display().to_string();
-                ui.label(format!("Config Directory: {}", cfg_dir));
-                ui.label(format!("Detected Controllers: {}", self.rm.controller_count()));
-                ui.label(format!("Telemetry Sensors: {}", self.hw_sync.devices().len()));
+                ui.label(format!("Config Directory: {}", self.snap.config_dir));
+                ui.label(format!("Detected Controllers: {}", self.snap.controllers.len()));
+                ui.label(format!("Telemetry Sensors: {}", self.snap.hw_devices.len()));
                 ui.add_space(8.0);
                 if secondary_btn(ui, p, icons::PLUS, "Add Virtual 20-LED Strip").clicked() {
-                    self.rm
-                        .add_controller(Box::new(VirtualController::new("Virtual Strip", 20)));
-                    self.status_msg = "Added Virtual 20-LED Strip".into();
+                    pending_req = Some(IpcRequest::AddVirtualStrip);
                 }
             });
         });
+
+        if let Some(req) = pending_req {
+            let _ = self.send(req);
+        }
     }
 }
 
 impl eframe::App for RustedColorGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.pending_minimize {
-            self.pending_minimize = false;
-            self.window_visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if self.last_refresh.elapsed() >= Duration::from_millis(80) {
+            self.refresh_snapshot();
         }
 
-        // Intercept window close button -> hide to system tray instead of taskbar/exit
-        if ctx.input(|i| i.viewport().close_requested()) && self.minimize_to_tray && !self.allow_exit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.window_visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
-        // Handle system tray commands
-        while let Ok(cmd) = self.tray.rx.try_recv() {
-            match cmd {
-                TrayCommand::ToggleWindow => {
-                    self.window_visible = !self.window_visible;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.window_visible));
-                    if self.window_visible {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                }
-                TrayCommand::ShowWindow => {
-                    self.window_visible = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayCommand::AllOff => {
-                    self.effects.stop_all();
-                    self.hw_sync.stop_all();
-                    for ctrl_arc in self.rm.controllers() {
-                        let mut ctrl = ctrl_arc.lock();
-                        ctrl.state_mut().set_all_leds(RgbColor::BLACK);
-                        let _ = ctrl.device_update_leds();
-                    }
-                    self.status_msg = "All LEDs turned off (tray)".into();
-                }
-                TrayCommand::Quit => {
-                    self.allow_exit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
+        // Native Wayland close/minimize-to-tray:
+        // - If minimize_to_tray is enabled: exiting this --window child destroys the Wayland surface
+        //   cleanly (0 GPU/VRAM, off taskbar) while the headless daemon + tray keep running.
+        // - If minimize_to_tray is disabled: clicking X also tells the daemon to quit.
+        let (close_req, is_minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.close_requested(), vp.minimized.unwrap_or(false))
+        });
+        if close_req && !self.snap.minimize_to_tray {
+            let _ = self.client.call(&IpcRequest::QuitDaemon);
+        } else if is_minimized && self.snap.minimize_to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -1315,12 +1387,11 @@ impl eframe::App for RustedColorGui {
                     .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| {
-                // Brand Header
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(icons::SPARKLES).size(26.0).color(p.accent));
                     ui.vertical(|ui| {
                         ui.label(RichText::new("RustedColor").size(17.0).strong());
-                        ui.label(RichText::new("OpenRGB in Rust").size(11.0).color(p.text_muted));
+                        ui.label(RichText::new("Native Wayland").size(11.0).color(p.text_muted));
                     });
                 });
                 ui.add_space(16.0);
@@ -1347,14 +1418,13 @@ impl eframe::App for RustedColorGui {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!("{} devices active", self.rm.controller_count()))
+                        RichText::new(format!("{} devices active", self.snap.controllers.len()))
                             .size(11.5)
                             .color(p.text_muted),
                     );
                 });
             });
 
-        // Bottom Status Bar
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::NONE
@@ -1368,7 +1438,6 @@ impl eframe::App for RustedColorGui {
                 });
             });
 
-        // Main Workspace Content
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(Margin::same(10)))
             .show(ctx, |ui| match self.active_tab {
@@ -1379,5 +1448,42 @@ impl eframe::App for RustedColorGui {
                 Tab::SdkServer => self.ui_sdk_server(ui, p),
                 Tab::Settings => self.ui_settings(ctx, ui, p),
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_x_mapping_handles_empty_zone_and_bounds() {
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(10.0, 0.0, 100.0, 0), None);
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(10.0, 0.0, 0.0, 10), None);
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(10.0, 0.0, -5.0, 10), None);
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(0.0, 10.0, 100.0, 1), Some(0));
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(150.0, 10.0, 100.0, 1), Some(0));
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(5.0, 10.0, 100.0, 4), Some(0));
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(10.0, 10.0, 100.0, 4), Some(0));
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(36.0, 10.0, 100.0, 4), Some(1));
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(61.0, 10.0, 100.0, 4), Some(2));
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(109.0, 10.0, 100.0, 4), Some(3));
+        assert_eq!(RustedColorGui::map_strip_x_to_led_idx(110.0, 10.0, 100.0, 4), Some(3));
+    }
+
+    #[test]
+    fn matrix_cell_mapping_skips_gaps_and_applies_zone_offset() {
+        let map = MatrixMap {
+            height: 2,
+            width: 3,
+            map: vec![0, u32::MAX, 1, 2, 3, 99],
+        };
+        assert_eq!(RustedColorGui::map_matrix_cell_to_led_idx(10, &map, 0, 0, 16), Some(10));
+        assert_eq!(RustedColorGui::map_matrix_cell_to_led_idx(10, &map, 0, 1, 16), None);
+        assert_eq!(RustedColorGui::map_matrix_cell_to_led_idx(10, &map, 0, 2, 16), Some(11));
+        assert_eq!(RustedColorGui::map_matrix_cell_to_led_idx(10, &map, 1, 0, 16), Some(12));
+        assert_eq!(RustedColorGui::map_matrix_cell_to_led_idx(10, &map, 1, 2, 16), None);
+        assert_eq!(RustedColorGui::map_matrix_cell_to_led_idx(10, &map, 2, 0, 16), None);
+        let empty = MatrixMap { height: 0, width: 0, map: vec![] };
+        assert_eq!(RustedColorGui::map_matrix_cell_to_led_idx(0, &empty, 0, 0, 16), None);
     }
 }

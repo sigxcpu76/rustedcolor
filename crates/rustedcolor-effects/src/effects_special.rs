@@ -1,7 +1,11 @@
+use anyhow::Result;
 use rustedcolor_core::RgbColor;
 use rand::Rng;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 use crate::audio::AudioSpectrum;
 use crate::effect::{EffectCategory, EffectParams, RgbEffect};
@@ -301,5 +305,342 @@ impl RgbEffect for AudioStar {
             let k = (1.0 - d / reach).clamp(0.0, 1.0);
             *c = RgbColor::from_hsv((self.phase + d * 15.0).rem_euclid(360.0), 1.0, k);
         }
+    }
+}
+
+// Intentional omission: `Shaders` (`OpenRGBEffectsPlugin` `Effects/Shaders/Shaders.cpp`)
+// Upstream compiles arbitrary user GLSL fragment shaders using an offscreen Qt/OpenGL
+// `QOpenGLContext` + `QGLSLHighlighter` runtime. Pulling in `wgpu`/`naga`/`glutin`/EGL solely
+// for headless CPU readback introduces heavy GPU/windowing dependencies and fails on headless
+// systems without an EGL/GPU device. `Shaders` is therefore intentionally omitted from
+// `available_effects()`; `legacy_import.rs` recognizes `"EffectClassName": "Shaders"`, logs a
+// warning, and skips it gracefully without failing import.
+
+#[derive(Clone, Debug)]
+struct GifFrame {
+    width: usize,
+    height: usize,
+    delay_secs: f32,
+    pixels: Vec<RgbColor>,
+}
+
+/// Animated GIF player (`EffectClassName`: `"GifPlayer"` / `"GIFPlayer"`).
+///
+/// Decodes animated `.gif` frames from `params.gif_path` (caching `loaded_path` so frames are
+/// only re-decoded when the path changes) and falls back to an animated palette gradient when
+/// no file is loaded.
+#[derive(Default)]
+pub struct GifPlayer {
+    loaded_path: Option<PathBuf>,
+    loaded_from_bytes: bool,
+    frames: Vec<GifFrame>,
+    frame_idx: usize,
+    elapsed_in_frame: f32,
+    fallback_phase: f32,
+    load_count: usize,
+}
+
+impl GifPlayer {
+    /// Decode an animated GIF directly from an in-memory byte slice (useful for tests).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let frames = Self::decode_gif_reader(Cursor::new(bytes))?;
+        Ok(Self {
+            loaded_path: None,
+            loaded_from_bytes: true,
+            frames,
+            frame_idx: 0,
+            elapsed_in_frame: 0.0,
+            fallback_phase: 0.0,
+            load_count: 1,
+        })
+    }
+
+    pub fn loaded_path(&self) -> Option<&Path> {
+        self.loaded_path.as_deref()
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn current_frame_index(&self) -> usize {
+        self.frame_idx
+    }
+
+    pub fn load_count(&self) -> usize {
+        self.load_count
+    }
+
+    fn reload_if_needed(&mut self, desired_path: Option<&PathBuf>) {
+        let same_path = match (&self.loaded_path, desired_path) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if same_path {
+            return;
+        }
+
+        self.loaded_path = desired_path.cloned();
+        self.loaded_from_bytes = false;
+        self.frame_idx = 0;
+        self.elapsed_in_frame = 0.0;
+        self.frames.clear();
+
+        if let Some(path) = desired_path {
+            match std::fs::read(path).map_err(anyhow::Error::from).and_then(|bytes| {
+                Self::decode_gif_reader(Cursor::new(bytes))
+            }) {
+                Ok(frames) => {
+                    self.frames = frames;
+                    self.load_count += 1;
+                }
+                Err(err) => {
+                    warn!("GifPlayer failed to load {}: {err}", path.display());
+                }
+            }
+        }
+    }
+
+    fn decode_gif_reader<R: std::io::Read>(reader: R) -> Result<Vec<GifFrame>> {
+        let mut opts = gif::DecodeOptions::new();
+        opts.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = opts.read_info(reader)?;
+        let canvas_w = (decoder.width() as usize).max(1);
+        let canvas_h = (decoder.height() as usize).max(1);
+        let mut canvas = vec![RgbColor::BLACK; canvas_w * canvas_h];
+        let mut frames = Vec::new();
+
+        while let Some(frame) = decoder.read_next_frame()? {
+            let prev_canvas = if frame.dispose == gif::DisposalMethod::Previous {
+                Some(canvas.clone())
+            } else {
+                None
+            };
+
+            let fw = frame.width as usize;
+            let fh = frame.height as usize;
+            let fx = frame.left as usize;
+            let fy = frame.top as usize;
+            let rgba = &frame.buffer;
+
+            for y in 0..fh {
+                let cy = fy + y;
+                if cy >= canvas_h {
+                    continue;
+                }
+                for x in 0..fw {
+                    let cx = fx + x;
+                    if cx >= canvas_w {
+                        continue;
+                    }
+                    let idx = (y * fw + x) * 4;
+                    if idx + 3 >= rgba.len() {
+                        continue;
+                    }
+                    let a = rgba[idx + 3];
+                    if a > 0 {
+                        canvas[cy * canvas_w + cx] =
+                            RgbColor::from_rgb(rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+                    }
+                }
+            }
+
+            let delay_secs = if frame.delay == 0 {
+                0.1
+            } else {
+                (frame.delay as f32 * 0.01).max(0.01)
+            };
+            frames.push(GifFrame {
+                width: canvas_w,
+                height: canvas_h,
+                delay_secs,
+                pixels: canvas.clone(),
+            });
+
+            match frame.dispose {
+                gif::DisposalMethod::Background => {
+                    for y in 0..fh {
+                        let cy = fy + y;
+                        if cy >= canvas_h {
+                            continue;
+                        }
+                        for x in 0..fw {
+                            let cx = fx + x;
+                            if cx < canvas_w {
+                                canvas[cy * canvas_w + cx] = RgbColor::BLACK;
+                            }
+                        }
+                    }
+                }
+                gif::DisposalMethod::Previous => {
+                    if let Some(prev) = prev_canvas {
+                        canvas = prev;
+                    }
+                }
+                gif::DisposalMethod::Any | gif::DisposalMethod::Keep => {}
+            }
+        }
+
+        Ok(frames)
+    }
+}
+
+impl RgbEffect for GifPlayer {
+    fn class_name(&self) -> &'static str { "GifPlayer" }
+    fn display_name(&self) -> &'static str { "GIF Player" }
+    fn category(&self) -> EffectCategory { EffectCategory::Special }
+    fn step(&mut self, dt: f32, params: &EffectParams, out: &mut [RgbColor]) {
+        if !(self.loaded_from_bytes && params.gif_path.is_none()) {
+            self.reload_if_needed(params.gif_path.as_ref());
+        }
+
+        if self.frames.is_empty() {
+            self.fallback_phase = (self.fallback_phase + dt * params.speed as f32 * 0.015).rem_euclid(1.0);
+            let n = out.len().max(1) as f32;
+            for (i, c) in out.iter_mut().enumerate() {
+                let t = (self.fallback_phase + i as f32 / n).rem_euclid(1.0);
+                *c = params.palette_color(t, self.fallback_phase * 5.0);
+            }
+            return;
+        }
+
+        let speed_scale = (params.speed.max(1) as f32) / 50.0;
+        self.elapsed_in_frame += dt * speed_scale;
+        while self.frames.len() > 1 {
+            let delay = self.frames[self.frame_idx].delay_secs.max(0.01);
+            if self.elapsed_in_frame < delay {
+                break;
+            }
+            self.elapsed_in_frame -= delay;
+            self.frame_idx = (self.frame_idx + 1) % self.frames.len();
+        }
+
+        let frame = &self.frames[self.frame_idx];
+        let n = out.len();
+        if n == 0 || frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        let sample_y = frame.height / 2;
+        for (i, c) in out.iter_mut().enumerate() {
+            let sample_x = if n <= 1 {
+                frame.width / 2
+            } else {
+                (i * (frame.width - 1)) / (n - 1)
+            };
+            *c = frame.pixels[sample_y * frame.width + sample_x];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    fn encode_two_frame_test_gif(c0: [u8; 3], c1: [u8; 3]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let palette = [
+            c0[0], c0[1], c0[2],
+            c1[0], c1[1], c1[2],
+        ];
+        {
+            let mut encoder = gif::Encoder::new(&mut out, 4, 2, &palette).unwrap();
+            encoder.set_repeat(gif::Repeat::Infinite).unwrap();
+
+            let mut frame0 = gif::Frame::default();
+            frame0.width = 4;
+            frame0.height = 2;
+            frame0.delay = 10; // 100 ms
+            frame0.buffer = Cow::Borrowed(&[0u8; 8]);
+            encoder.write_frame(&frame0).unwrap();
+
+            let mut frame1 = gif::Frame::default();
+            frame1.width = 4;
+            frame1.height = 2;
+            frame1.delay = 10; // 100 ms
+            frame1.buffer = Cow::Borrowed(&[1u8; 8]);
+            encoder.write_frame(&frame1).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn gif_player_decodes_memory_frames_and_advances() {
+        let bytes = encode_two_frame_test_gif([255, 0, 0], [0, 0, 255]);
+        let mut player = GifPlayer::from_bytes(&bytes).expect("valid animated GIF");
+        assert_eq!(player.frame_count(), 2);
+        assert_eq!(player.current_frame_index(), 0);
+
+        let params = EffectParams::default();
+        let mut buf = vec![RgbColor::BLACK; 4];
+
+        // Frame 0 (red)
+        player.step(0.02, &params, &mut buf);
+        assert_eq!(player.current_frame_index(), 0);
+        assert!(buf.iter().all(|&c| c == RgbColor::RED));
+
+        // Advance past 100ms delay -> Frame 1 (blue)
+        player.step(0.10, &params, &mut buf);
+        assert_eq!(player.current_frame_index(), 1);
+        assert!(buf.iter().all(|&c| c == RgbColor::BLUE));
+
+        // Advance past second 100ms delay -> wraps to Frame 0 (red)
+        player.step(0.10, &params, &mut buf);
+        assert_eq!(player.current_frame_index(), 0);
+        assert!(buf.iter().all(|&c| c == RgbColor::RED));
+    }
+
+    #[test]
+    fn gif_player_caches_loaded_path_and_falls_back_when_cleared() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustedcolor_gif_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.gif");
+        let path_b = dir.join("b.gif");
+        std::fs::write(&path_a, encode_two_frame_test_gif([0, 255, 0], [255, 255, 0])).unwrap();
+        std::fs::write(&path_b, encode_two_frame_test_gif([0, 255, 255], [255, 0, 255])).unwrap();
+
+        let mut player = GifPlayer::default();
+        let mut params = EffectParams::default();
+        let mut buf = vec![RgbColor::BLACK; 4];
+
+        // Fallback gradient when no file is loaded
+        player.step(0.05, &params, &mut buf);
+        assert_eq!(player.load_count(), 0);
+        assert_eq!(player.frame_count(), 0);
+        assert!(buf.iter().any(|&c| c != RgbColor::BLACK));
+
+        // Set path_a -> loads once, then remains cached across steps
+        params.gif_path = Some(path_a.clone());
+        player.step(0.02, &params, &mut buf);
+        assert_eq!(player.loaded_path(), Some(path_a.as_path()));
+        assert_eq!(player.load_count(), 1);
+        assert!(buf.iter().all(|&c| c == RgbColor::GREEN));
+
+        player.step(0.02, &params, &mut buf);
+        player.step(0.02, &params, &mut buf);
+        assert_eq!(player.load_count(), 1);
+
+        // Switch to path_b -> reloads
+        params.gif_path = Some(path_b.clone());
+        player.step(0.02, &params, &mut buf);
+        assert_eq!(player.loaded_path(), Some(path_b.as_path()));
+        assert_eq!(player.load_count(), 2);
+        assert!(buf.iter().all(|&c| c == RgbColor::CYAN));
+
+        // Clear path -> clears frames and resumes palette fallback
+        params.gif_path = None;
+        player.step(0.05, &params, &mut buf);
+        assert_eq!(player.loaded_path(), None);
+        assert_eq!(player.frame_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

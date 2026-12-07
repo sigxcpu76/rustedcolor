@@ -1,4 +1,13 @@
 pub mod asus_aura_usb;
+pub mod batch_corsair_ext;
+pub mod batch_hid_hardware;
+pub mod batch_hid_keyboards;
+pub mod batch_hid_peripherals;
+pub mod batch_net_serial_usb;
+pub mod batch_platform;
+pub mod batch_smbus_dram_mb;
+pub mod batch_smbus_gpu;
+pub mod batch_vendor_ext;
 pub mod corsair_lighting_node;
 pub mod crucial_corsair_dram;
 pub mod ene_smbus_dram;
@@ -28,7 +37,7 @@ pub use razer::RazerController;
 pub use steelseries::SteelSeriesController;
 pub use virtual_device::VirtualController;
 
-/// Register all ported HID and I2C/SMBus hardware detectors with the `ResourceManager`.
+/// Register all ported hardware detectors with the `ResourceManager`.
 pub fn register_all_detectors(rm: &ResourceManager) {
     rm.register_hid_detector("Razer", Box::new(razer::detect_razer));
     rm.register_hid_detector(
@@ -60,4 +69,14 @@ pub fn register_all_detectors(rm: &ResourceManager) {
         "Corsair SMBus DRAM",
         Box::new(crucial_corsair_dram::detect_corsair_dram),
     );
+
+    batch_corsair_ext::register_detectors(rm);
+    batch_vendor_ext::register_detectors(rm);
+    batch_smbus_dram_mb::register_detectors(rm);
+    batch_smbus_gpu::register_detectors(rm);
+    batch_hid_keyboards::register_detectors(rm);
+    batch_hid_hardware::register_detectors(rm);
+    batch_hid_peripherals::register_detectors(rm);
+    batch_net_serial_usb::register_detectors(rm);
+    batch_platform::register_detectors(rm);
 }

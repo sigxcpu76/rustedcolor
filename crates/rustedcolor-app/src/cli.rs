@@ -10,6 +10,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub gui: bool,
 
+    /// Show and focus the existing RustedColor window if already running
+    #[arg(long)]
+    pub window: bool,
+
     /// Start GUI window minimized
     #[arg(long)]
     pub startminimized: bool,
@@ -97,6 +101,14 @@ pub struct CliArgs {
     /// Save current state to a profile by name
     #[arg(long = "save-profile")]
     pub save_profile: Option<String>,
+
+    /// Print Linux udev rules (60-openrgb.rules) to stdout and exit
+    #[arg(long = "print-udev-rules")]
+    pub print_udev_rules: bool,
+
+    /// Write Linux udev rules (60-openrgb.rules) to a file and exit
+    #[arg(long = "generate-udev-rules", value_name = "FILEPATH")]
+    pub generate_udev_rules: Option<PathBuf>,
 }
 
 impl CliArgs {
@@ -112,7 +124,32 @@ impl CliArgs {
             || self.autostart_check
             || self.autostart_enable.is_some()
             || self.autostart_disable
+            || self.print_udev_rules
+            || self.generate_udev_rules.is_some()
     }
+}
+
+pub fn write_udev_rules_file(rm: &ResourceManager, path: &std::path::Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, rm.generate_udev_rules())?;
+    Ok(())
+}
+
+pub fn handle_udev_rules_cli(args: &CliArgs, rm: &ResourceManager) -> Result<bool> {
+    if !args.print_udev_rules && args.generate_udev_rules.is_none() {
+        return Ok(false);
+    }
+    if args.print_udev_rules {
+        print!("{}", rm.generate_udev_rules());
+    }
+    if let Some(ref path) = args.generate_udev_rules {
+        write_udev_rules_file(rm, path)?;
+    }
+    Ok(true)
 }
 
 pub fn run_cli_actions(args: &CliArgs, rm: &ResourceManager) -> Result<()> {
@@ -225,4 +262,68 @@ pub fn run_cli_actions(args: &CliArgs, rm: &ResourceManager) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udev_flags_parse_and_trigger_has_cli_actions() {
+        let print_args = CliArgs::try_parse_from(["rustedcolor", "--print-udev-rules"]).unwrap();
+        assert!(print_args.print_udev_rules);
+        assert!(print_args.generate_udev_rules.is_none());
+        assert!(print_args.has_cli_actions());
+
+        let gen_args = CliArgs::try_parse_from([
+            "rustedcolor",
+            "--generate-udev-rules",
+            "/tmp/60-openrgb.rules",
+        ])
+        .unwrap();
+        assert!(!gen_args.print_udev_rules);
+        assert_eq!(
+            gen_args.generate_udev_rules,
+            Some(PathBuf::from("/tmp/60-openrgb.rules"))
+        );
+        assert!(gen_args.has_cli_actions());
+
+        let plain_args = CliArgs::try_parse_from(["rustedcolor"]).unwrap();
+        assert!(!plain_args.has_cli_actions());
+    }
+
+    #[test]
+    fn generate_udev_rules_writes_registered_devices_without_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustedcolor_cli_udev_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("nested").join("60-openrgb.rules");
+
+        let args = CliArgs::try_parse_from([
+            "rustedcolor",
+            "--generate-udev-rules",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let rm = ResourceManager::new(Some(dir.clone()));
+        rustedcolor_controllers::register_all_detectors(&rm);
+
+        let handled = handle_udev_rules_cli(&args, &rm).unwrap();
+        assert!(handled);
+        assert_eq!(rm.controller_count(), 0);
+
+        let rules = std::fs::read_to_string(&out_path).unwrap();
+        assert!(rules.contains("KERNEL==\"i2c-[0-99]*\", TAG+=\"uaccess\""));
+        assert!(rules.contains("ATTRS{idVendor}==\"1532\", ATTRS{idProduct}==\"00a3\""));
+        assert!(rules.contains("ATTRS{idVendor}==\"048d\", ATTRS{idProduct}==\"5711\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

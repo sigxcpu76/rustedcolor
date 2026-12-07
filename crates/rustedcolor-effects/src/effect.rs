@@ -1,5 +1,6 @@
 use rustedcolor_core::RgbColor;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 use crate::audio::AudioSpectrum;
 
@@ -40,6 +41,8 @@ pub struct EffectParams {
     pub only_first_color: bool,
     pub user_colors: Vec<RgbColor>,
     pub auto_start: bool,
+    #[serde(default)]
+    pub gif_path: Option<PathBuf>,
 }
 
 impl Default for EffectParams {
@@ -59,6 +62,7 @@ impl Default for EffectParams {
                 RgbColor::from_rgb(128, 0, 255),
             ],
             auto_start: false,
+            gif_path: None,
         }
     }
 }

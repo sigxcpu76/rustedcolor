@@ -3,7 +3,7 @@ use rustedcolor_core::{ResourceManager, RgbColor};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use crate::audio::AudioCapture;
 use crate::effect::{EffectParams, RgbEffect, ZoneTarget};
 use crate::effects::create_effect;
+use crate::legacy_import::parse_legacy_effect_settings;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedEffectEntry {
@@ -269,11 +270,35 @@ impl EffectsEngine {
     }
 
     pub fn load_settings(&self) -> Result<()> {
-        if !self.settings_path.exists() {
+        if self.settings_path.exists() {
+            let raw = std::fs::read_to_string(&self.settings_path)?;
+            let entries: Vec<SavedEffectEntry> = serde_json::from_str(&raw)?;
+            for entry in entries {
+                if let Some(id) = self.add_effect(&entry.class_name)
+                    && let Some(inst) = self.instances.lock().iter_mut().find(|e| e.id == id)
+                {
+                    inst.custom_name = entry.custom_name;
+                    inst.running = entry.params.auto_start;
+                    inst.params = entry.params;
+                    inst.targets = entry.targets;
+                    inst.select_all = entry.select_all;
+                }
+            }
             return Ok(());
         }
-        let raw = std::fs::read_to_string(&self.settings_path)?;
-        let entries: Vec<SavedEffectEntry> = serde_json::from_str(&raw)?;
+
+        if let Some(legacy_path) = self.settings_path.parent().map(|p| p.join("EffectSettings.json"))
+            && legacy_path.exists()
+        {
+            self.import_legacy_effect_settings(&legacy_path)?;
+        }
+        Ok(())
+    }
+
+    pub fn import_legacy_effect_settings(&self, path: &Path) -> Result<usize> {
+        let raw = std::fs::read_to_string(path)?;
+        let entries = parse_legacy_effect_settings(&raw)?;
+        let mut imported = 0usize;
         for entry in entries {
             if let Some(id) = self.add_effect(&entry.class_name)
                 && let Some(inst) = self.instances.lock().iter_mut().find(|e| e.id == id)
@@ -283,14 +308,81 @@ impl EffectsEngine {
                 inst.params = entry.params;
                 inst.targets = entry.targets;
                 inst.select_all = entry.select_all;
+                imported += 1;
             }
         }
-        Ok(())
+        Ok(imported)
     }
 }
 
 impl Drop for EffectsEngine {
     fn drop(&mut self) {
         self.stop_worker();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_settings_falls_back_to_legacy_effect_settings_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustedcolor_effects_engine_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins_dir = dir.join("plugins").join("settings");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let legacy_json = r#"{
+            "version": 2,
+            "Effects": [
+                {
+                    "EffectClassName": "Shaders",
+                    "CustomName": "Skipped Shader"
+                },
+                {
+                    "EffectClassName": "GIFPlayer",
+                    "CustomName": "Imported GIF",
+                    "AutoStart": true,
+                    "CustomSettings": { "fileName": "/tmp/demo.gif" }
+                }
+            ]
+        }"#;
+        let legacy_path = plugins_dir.join("EffectSettings.json");
+        std::fs::write(&legacy_path, legacy_json).unwrap();
+
+        let rm = ResourceManager::new(Some(dir.clone()));
+        let engine = EffectsEngine::new(rm.clone());
+
+        engine.with_instances(|insts| {
+            assert_eq!(insts.len(), 1);
+            assert_eq!(insts[0].class_name, "GifPlayer");
+            assert_eq!(insts[0].custom_name, "Imported GIF");
+            assert!(insts[0].running);
+            assert_eq!(
+                insts[0].params.gif_path,
+                Some(PathBuf::from("/tmp/demo.gif"))
+            );
+        });
+
+        // Direct import API returns count of imported effects
+        let imported = engine
+            .import_legacy_effect_settings(&legacy_path)
+            .expect("import should succeed");
+        assert_eq!(imported, 1);
+
+        // Save RustEffects.json and verify it takes precedence over EffectSettings.json
+        engine.save_settings().unwrap();
+        let engine2 = EffectsEngine::new(rm);
+        engine2.with_instances(|insts| {
+            assert_eq!(insts.len(), 2);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

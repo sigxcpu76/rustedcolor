@@ -60,6 +60,17 @@ impl SettingsManager {
         self.data.insert(key.into(), value);
     }
 
+    /// Check whether a detector is enabled under `"Detectors" -> "detectors" -> <name>`
+    /// in `OpenRGB.json`. Defaults to `true` when absent.
+    pub fn is_detector_enabled(&self, name: &str) -> bool {
+        self.data
+            .get("Detectors")
+            .and_then(|d| d.get("detectors"))
+            .and_then(|m| m.get(name))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
     pub fn save(&self) -> Result<()> {
         if let Some(parent) = self.settings_path.parent() {
             std::fs::create_dir_all(parent)?;

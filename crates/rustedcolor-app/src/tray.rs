@@ -112,6 +112,7 @@ impl ksni::Tray for RustedColorTray {
 
 pub struct TrayHandle {
     pub rx: Receiver<TrayCommand>,
+    pub tx: Sender<TrayCommand>,
     _handle: Option<ksni::blocking::Handle<RustedColorTray>>,
 }
 
@@ -119,7 +120,7 @@ impl TrayHandle {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel();
         let tray = RustedColorTray {
-            tx,
+            tx: tx.clone(),
             icon: load_tray_icon_pixmap(),
         };
         let handle = match tray.spawn() {
@@ -134,6 +135,7 @@ impl TrayHandle {
         };
         Self {
             rx,
+            tx,
             _handle: handle,
         }
     }

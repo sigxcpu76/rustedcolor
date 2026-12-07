@@ -21,6 +21,9 @@ pub struct HidDeviceInfo {
 pub trait HidTransport: Send {
     fn write(&self, data: &[u8]) -> Result<usize>;
     fn read_timeout(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize>;
+    fn read(&self, buf: &mut [u8]) -> Result<usize> {
+        self.read_timeout(buf, -1)
+    }
     fn send_feature_report(&self, data: &[u8]) -> Result<()>;
     fn get_feature_report(&self, buf: &mut [u8]) -> Result<usize>;
 }
@@ -74,12 +77,45 @@ pub fn enumerate_hid_devices(api: &HidApi) -> Vec<HidDeviceInfo> {
         .collect()
 }
 
-/// OS-abstracted I2C/SMBus interface (for future motherboard/RAM/GPU I2C controllers).
+/// OS-abstracted I2C/SMBus interface (for motherboard/RAM/GPU I2C controllers).
 pub trait I2cTransport: Send {
     fn bus_name(&self) -> &str;
+    fn dev_path(&self) -> &str {
+        ""
+    }
+    fn write_quick(&mut self, _addr: u8, _val: u8) -> Result<()> {
+        anyhow::bail!("I2C write_quick not implemented")
+    }
+    fn read_byte(&mut self, _addr: u8) -> Result<u8> {
+        anyhow::bail!("I2C read_byte not implemented")
+    }
+    fn write_byte(&mut self, _addr: u8, _val: u8) -> Result<()> {
+        anyhow::bail!("I2C write_byte not implemented")
+    }
     fn read_byte_data(&mut self, addr: u8, reg: u8) -> Result<u8>;
     fn write_byte_data(&mut self, addr: u8, reg: u8, val: u8) -> Result<()>;
+    fn read_word_data(&mut self, _addr: u8, _reg: u8) -> Result<u16> {
+        anyhow::bail!("I2C read_word_data not implemented")
+    }
+    fn write_word_data(&mut self, _addr: u8, _reg: u8, _val: u16) -> Result<()> {
+        anyhow::bail!("I2C write_word_data not implemented")
+    }
+    fn read_block_data(&mut self, _addr: u8, _reg: u8) -> Result<Vec<u8>> {
+        anyhow::bail!("I2C read_block_data not implemented")
+    }
     fn write_block_data(&mut self, addr: u8, reg: u8, data: &[u8]) -> Result<()>;
+    fn write_smbus_block_data(&mut self, _addr: u8, _reg: u8, _data: &[u8]) -> Result<()> {
+        anyhow::bail!("I2C write_smbus_block_data not implemented")
+    }
+    fn read_i2c_block_data(&mut self, _addr: u8, _reg: u8, _len: u8) -> Result<Vec<u8>> {
+        anyhow::bail!("I2C read_i2c_block_data not implemented")
+    }
+    fn i2c_write_raw(&mut self, _addr: u8, _data: &[u8]) -> Result<()> {
+        anyhow::bail!("I2C i2c_write_raw not implemented")
+    }
+    fn i2c_read_raw(&mut self, _addr: u8, _buf: &mut [u8]) -> Result<usize> {
+        anyhow::bail!("I2C i2c_read_raw not implemented")
+    }
 }
 
 /// Read motherboard DMI board name on Linux (`/sys/class/dmi/id/board_name`).

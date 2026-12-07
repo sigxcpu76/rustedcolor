@@ -12,6 +12,17 @@ pub const IT8297_VID: u16 = 0x048D;
 pub const IT5711_PID: u16 = 0x5711;
 pub const IT8297_PID: u16 = 0x8297;
 pub const IT5702_PID: u16 = 0x5702;
+pub const IT8950_PID: u16 = 0x8950;
+pub const GC_USB_VID: u16 = 0x0414;
+pub const GC_A100_PID: u16 = 0xA100;
+
+pub const GIGABYTE_FUSION2_USB_UDEV_IDS: &[(Option<u16>, Option<u16>)] = &[
+    (Some(IT8297_VID), Some(IT8297_PID)),
+    (Some(IT8297_VID), Some(IT8950_PID)),
+    (Some(IT8297_VID), Some(IT5702_PID)),
+    (Some(IT8297_VID), Some(IT5711_PID)),
+    (Some(GC_USB_VID), Some(GC_A100_PID)),
+];
 
 const REPORT_ID: u8 = 0xCC;
 const PKT_LEN: usize = 64;
@@ -611,7 +622,21 @@ fn build_fusion2_modes() -> Vec<Mode> {
     ]
 }
 
-/// HID detector for Gigabyte RGB Fusion 2 USB (`048D:5711`, `048D:8297`, `048D:5702`).
+/// Returns `true` if `info` matches a supported Gigabyte RGB Fusion 2 USB HID interface.
+pub fn matches_gigabyte_fusion2_usb(info: &HidDeviceInfo) -> bool {
+    let vid_pid_match = (info.vendor_id == IT8297_VID
+        && matches!(
+            info.product_id,
+            IT5711_PID | IT8297_PID | IT5702_PID | IT8950_PID
+        ))
+        || (info.vendor_id == GC_USB_VID && info.product_id == GC_A100_PID);
+    if !vid_pid_match {
+        return false;
+    }
+    info.usage_page == 0 || (info.usage_page == 0xFF89 && info.usage == 0xCC)
+}
+
+/// HID detector for Gigabyte RGB Fusion 2 USB (`048D:5711`, `048D:8297`, `048D:8950`, `048D:5702`, `0414:A100`).
 pub fn detect_gigabyte_fusion2_usb(
     api: &HidApi,
     devices: &[HidDeviceInfo],
@@ -620,21 +645,15 @@ pub fn detect_gigabyte_fusion2_usb(
     let mut seen_paths = std::collections::HashSet::new();
 
     for info in devices {
-        if info.vendor_id != IT8297_VID {
-            continue;
-        }
-        if !matches!(info.product_id, IT5711_PID | IT8297_PID | IT5702_PID) {
-            continue;
-        }
-        if info.usage_page != 0 && (info.usage_page != 0xFF89 || info.usage != 0xCC) {
+        if !matches_gigabyte_fusion2_usb(info) {
             continue;
         }
         if !seen_paths.insert(info.path_str.clone()) {
             continue;
         }
         debug!(
-            "Opening Gigabyte RGB Fusion 2 USB (0x{:04X}) at {}",
-            info.product_id, info.path_str
+            "Opening Gigabyte RGB Fusion 2 USB (0x{:04X}:0x{:04X}) at {}",
+            info.vendor_id, info.product_id, info.path_str
         );
         match NativeHidDevice::open_path(api, &info.path) {
             Ok(dev) => match GigabyteFusion2UsbController::open(
@@ -649,4 +668,124 @@ pub fn detect_gigabyte_fusion2_usb(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustedcolor_core::mock_transport::MockHidTransport;
+    use std::ffi::CString;
+
+    fn make_hid_info(vid: u16, pid: u16, usage_page: u16, usage: u16) -> HidDeviceInfo {
+        HidDeviceInfo {
+            path: CString::new("/dev/hidraw0").unwrap(),
+            path_str: "/dev/hidraw0".into(),
+            vendor_id: vid,
+            product_id: pid,
+            serial_number: String::new(),
+            manufacturer: "Gigabyte".into(),
+            product_string: "IT5711".into(),
+            interface_number: 0,
+            usage_page,
+            usage,
+        }
+    }
+
+    #[test]
+    fn detector_matches_all_5_pids() {
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x5711, 0xFF89, 0xCC)));
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8297, 0xFF89, 0xCC)));
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x5702, 0xFF89, 0xCC)));
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8950, 0xFF89, 0xCC)));
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x0414, 0xA100, 0xFF89, 0xCC)));
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8950, 0, 0)));
+        assert!(!matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8950, 0x0001, 0x06)));
+        assert!(!matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x1234, 0xFF89, 0xCC)));
+    }
+
+    #[test]
+    fn it5711_reads_0x60_0x61_calibration_and_frames_argb_packets() {
+        let mock = MockHidTransport::new();
+        let mut rep60 = [0u8; 64];
+        rep60[0] = REPORT_ID;
+        rep60[4..8].copy_from_slice(&[1, 2, 3, 0x05]); // fw_id=0x05 -> 16+4 onboard LEDs
+        rep60[11] = 0x02; // LampArray disable flag
+        LittleEndian::write_u32(&mut rep60[44..48], 0x0001_0002); // D_LED1: GRB (R->1, G->0, B->2)
+        LittleEndian::write_u32(&mut rep60[48..52], 0x0002_0100); // D_LED2: BGR (R->2, G->1, B->0)
+
+        let mut rep61 = [0u8; 64];
+        rep61[0] = REPORT_ID;
+        LittleEndian::write_u32(&mut rep61[4..8], 0x0000_0102); // D_LED3: RGB (R->0, G->1, B->2)
+        LittleEndian::write_u32(&mut rep61[8..12], 0x0001_0002);
+        LittleEndian::write_u32(&mut rep61[12..16], 0x0001_0002);
+        LittleEndian::write_u32(&mut rep61[16..20], 0x0001_0002);
+
+        mock.push_feature_response(rep60);
+        mock.push_feature_response(rep61);
+
+        let mut ctrl = GigabyteFusion2UsbController::open(
+            Box::new(mock.clone()),
+            IT5711_PID,
+            "HID: /dev/hidraw0".into(),
+        )
+        .unwrap();
+
+        assert_eq!(ctrl.dled_cal[0], 0x0001_0002);
+        assert_eq!(ctrl.dled_cal[1], 0x0002_0100);
+        assert_eq!(ctrl.dled_cal[2], 0x0000_0102);
+        assert_eq!(ctrl.state().zones[5].leds_count, 16);
+        assert_eq!(ctrl.state().zones[6].leds_count, 4);
+
+        let init_reports = mock.feature_reports_sent();
+        assert_eq!(init_reports[0][1], 0x60);
+        assert_eq!(init_reports[1][1], 0x61);
+        assert_eq!(init_reports[2][1], 0x48);
+        assert_eq!(init_reports[3][1], 0x31);
+        mock.clear();
+
+        ctrl.resize_zone(0, 2).unwrap();
+        ctrl.resize_zone(1, 1).unwrap();
+        ctrl.state_mut()
+            .set_zone_colors(0, &[RgbColor::from_rgb(0x11, 0x22, 0x33), RgbColor::from_rgb(0x44, 0x55, 0x66)])
+            .unwrap();
+        ctrl.state_mut()
+            .set_zone_colors(1, &[RgbColor::from_rgb(0xAA, 0xBB, 0xCC)])
+            .unwrap();
+        mock.clear();
+
+        ctrl.device_update_leds().unwrap();
+        let pkts = mock.feature_reports_sent();
+        assert_eq!(pkts[0][1], 0x32); // disable mask
+        assert_eq!(pkts[1][1], HDR_D_LED1_ARGB);
+        assert_eq!(pkts[1][4], 6); // 2 LEDs * 3 bytes
+        assert_eq!(&pkts[1][5..11], &[0x22, 0x11, 0x33, 0x55, 0x44, 0x66]); // GRB
+        assert_eq!(pkts[2][1], HDR_D_LED2_ARGB);
+        assert_eq!(&pkts[2][5..8], &[0xCC, 0xBB, 0xAA]); // BGR
+        let apply = pkts.last().unwrap();
+        assert_eq!(&apply[0..4], &[0xCC, 0x28, 0xFF, 0x07]);
+    }
+
+    #[test]
+    fn it8297_skips_0x61_and_uses_0x28_apply() {
+        let mock = MockHidTransport::new();
+        let mut rep60 = [0u8; 64];
+        rep60[0] = REPORT_ID;
+        LittleEndian::write_u32(&mut rep60[44..48], 0x0001_0002);
+        LittleEndian::write_u32(&mut rep60[48..52], 0x0001_0002);
+        mock.push_feature_response(rep60);
+
+        let mut ctrl = GigabyteFusion2UsbController::open(
+            Box::new(mock.clone()),
+            IT8297_PID,
+            "HID: /dev/hidraw0".into(),
+        )
+        .unwrap();
+        let init_cmds: Vec<u8> = mock.feature_reports_sent().iter().map(|p| p[1]).collect();
+        assert_eq!(init_cmds, vec![0x60, 0x31]);
+        mock.clear();
+
+        ctrl.device_update_leds().unwrap();
+        let apply = mock.feature_reports_sent().last().unwrap().clone();
+        assert_eq!(&apply[0..4], &[0xCC, 0x28, 0xFF, 0x00]);
+    }
 }
