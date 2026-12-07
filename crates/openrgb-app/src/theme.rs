@@ -114,10 +114,19 @@ pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
+    style.text_styles = [
+        (egui::TextStyle::Heading, egui::FontId::proportional(20.0)),
+        (egui::TextStyle::Body, egui::FontId::proportional(15.0)),
+        (egui::TextStyle::Button, egui::FontId::proportional(14.5)),
+        (egui::TextStyle::Monospace, egui::FontId::monospace(13.5)),
+        (egui::TextStyle::Small, egui::FontId::proportional(12.5)),
+    ]
+    .into();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.slider_width = 210.0;
-    style.spacing.interact_size = Vec2::new(40.0, 30.0);
+    style.spacing.slider_width = 220.0;
+    style.spacing.text_edit_width = 240.0;
+    style.spacing.interact_size = Vec2::new(44.0, 34.0);
     ctx.set_style(style);
 }
 
