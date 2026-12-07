@@ -429,7 +429,7 @@ mod linux_impl {
                 unsafe { CloseHandle(handle) };
                 return Err(err.into());
             }
-            dcb.BaudRate = config.baud_rate;
+            dcb.BaudRate = config.baud;
             dcb.ByteSize = config.data_bits;
             dcb.Parity = match config.parity {
                 SerialParity::None => NOPARITY,
@@ -462,7 +462,13 @@ mod linux_impl {
         }
 
         pub fn open_baud(port_path: &str, baud: u32) -> Result<Self> {
-            Self::open(port_path, SerialConfig::new(baud))
+            Self::open(
+                port_path,
+                SerialConfig {
+                    baud,
+                    ..Default::default()
+                },
+            )
         }
     }
 
@@ -579,8 +585,8 @@ mod linux_impl {
             if !port_name.is_empty() {
                 ports.push(SerialPortInfo {
                     port_path: port_name,
-                    vendor_id: 0,
-                    product_id: 0,
+                    vendor_id: None,
+                    product_id: None,
                     manufacturer: String::new(),
                     product: String::new(),
                     serial: String::new(),
