@@ -33,8 +33,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
-        run: cargo test --workspace
-
-      - name: Build release binary
-        run: cargo build --release --bin openrgb-rs
+      - name: Test and build release binary
+        run: |
+          cargo test --release --workspace
+          cargo build --release --bin openrgb-rs
