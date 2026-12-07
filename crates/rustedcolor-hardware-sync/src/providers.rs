@@ -127,6 +127,7 @@ impl HardwareMonitor {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_cpu_ticks() -> Option<(u64, u64)> {
     let raw = fs::read_to_string("/proc/stat").ok()?;
     let line = raw.lines().next()?;
@@ -143,6 +144,29 @@ fn read_cpu_ticks() -> Option<(u64, u64)> {
     Some((total, idle))
 }
 
+#[cfg(target_os = "windows")]
+fn read_cpu_ticks() -> Option<(u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let idle_t = to_u64(idle);
+    let total_t = to_u64(kernel).saturating_add(to_u64(user));
+    Some((total_t, idle_t))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_cpu_ticks() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn read_ram_percent() -> Option<f64> {
     let raw = fs::read_to_string("/proc/meminfo").ok()?;
     let mut total = 0.0f64;
@@ -158,6 +182,23 @@ fn read_ram_percent() -> Option<f64> {
         return None;
     }
     Some(((total - avail) / total * 100.0).clamp(0.0, 100.0))
+}
+
+#[cfg(target_os = "windows")]
+fn read_ram_percent() -> Option<f64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some((status.dwMemoryLoad as f64).clamp(0.0, 100.0))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_ram_percent() -> Option<f64> {
+    None
 }
 
 fn read_load_avg(idx: usize) -> Option<f64> {

@@ -118,7 +118,42 @@ pub trait I2cTransport: Send {
     }
 }
 
-/// Read motherboard DMI board name on Linux (`/sys/class/dmi/id/board_name`).
+#[cfg(target_os = "windows")]
+fn read_windows_bios_reg_string(value_name: &str) -> String {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+
+    let subkey: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\BIOS\0"
+        .encode_utf16()
+        .collect();
+    let val: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = [0u16; 256];
+    let mut byte_len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut byte_len,
+        )
+    };
+    if status != 0 || byte_len < 2 {
+        return String::new();
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    let end = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Read motherboard DMI board name on Linux (`/sys/class/dmi/id/board_name`) or Windows registry.
 pub fn read_dmi_board_name() -> String {
     #[cfg(target_os = "linux")]
     {
@@ -126,13 +161,17 @@ pub fn read_dmi_board_name() -> String {
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_bios_reg_string("BaseBoardProduct")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         String::new()
     }
 }
 
-/// Read motherboard DMI board vendor on Linux (`/sys/class/dmi/id/board_vendor`).
+/// Read motherboard DMI board vendor on Linux (`/sys/class/dmi/id/board_vendor`) or Windows registry.
 pub fn read_dmi_board_vendor() -> String {
     #[cfg(target_os = "linux")]
     {
@@ -140,7 +179,11 @@ pub fn read_dmi_board_vendor() -> String {
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_bios_reg_string("BaseBoardManufacturer")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         String::new()
     }

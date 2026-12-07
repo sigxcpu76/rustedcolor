@@ -61,35 +61,82 @@ impl AutostartConfig {
 }
 
 pub fn autostart_desktop_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("autostart")
-        .join("rustedcolor.desktop")
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RustedColor")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("autostart")
+            .join("rustedcolor.desktop")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_read_run_value() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let val: Vec<u16> = "RustedColor\0".encode_utf16().collect();
+    let mut buf = [0u16; 512];
+    let mut byte_len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut byte_len,
+        )
+    };
+    if status != 0 || byte_len < 2 {
+        return None;
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    let end = buf[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 pub fn is_autostart_enabled() -> bool {
-    autostart_desktop_path().exists()
+    #[cfg(target_os = "windows")]
+    {
+        win_read_run_value().is_some()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        autostart_desktop_path().exists()
+    }
 }
 
 pub fn read_autostart_config() -> AutostartConfig {
-    let path = autostart_desktop_path();
     let mut cfg = AutostartConfig::default();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    #[cfg(target_os = "windows")]
+    let exec_opt = win_read_run_value();
+    #[cfg(not(target_os = "windows"))]
+    let exec_opt = std::fs::read_to_string(autostart_desktop_path())
+        .ok()
+        .and_then(|raw| raw.lines().find_map(|l| l.strip_prefix("Exec=").map(|s| s.to_string())));
+
+    let Some(exec_line) = exec_opt else {
         return cfg;
     };
     cfg.enabled = true;
-    if let Some(exec_line) = raw.lines().find_map(|l| l.strip_prefix("Exec=")) {
-        cfg.current_exec = Some(exec_line.to_string());
-        cfg.start_minimized = exec_line.contains("--startminimized");
-        cfg.start_server = exec_line.contains("--server");
-        if let Some(after) = exec_line.split("--profile ").nth(1) {
-            let token = if let Some(rest) = after.strip_prefix('"') {
-                rest.split('"').next().unwrap_or("")
-            } else {
-                after.split_whitespace().next().unwrap_or("")
-            };
-            cfg.profile = token.to_string();
-        }
+    cfg.current_exec = Some(exec_line.clone());
+    cfg.start_minimized = exec_line.contains("--startminimized");
+    cfg.start_server = exec_line.contains("--server");
+    if let Some(after) = exec_line.split("--profile ").nth(1) {
+        let token = if let Some(rest) = after.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            after.split_whitespace().next().unwrap_or("")
+        };
+        cfg.profile = token.to_string();
     }
     cfg
 }
@@ -106,34 +153,89 @@ pub fn apply_autostart_config(cfg: &AutostartConfig) -> Result<Option<PathBuf>> 
 
 pub fn enable_autostart(extra_args: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    let path = autostart_desktop_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let exec_line = if extra_args.trim().is_empty() {
-        exe.display().to_string()
+        format!("\"{}\"", exe.display())
     } else {
-        format!("{} {}", exe.display(), extra_args.trim())
+        format!("\"{}\" {}", exe.display(), extra_args.trim())
     };
-    let content = format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=RustedColor\n\
-         Comment=OpenRGB RGB lighting control in Rust\n\
-         Exec={}\n\
-         Terminal=false\n\
-         Categories=Utility;\n\
-         X-GNOME-Autostart-enabled=true\n",
-        exec_line
-    );
-    std::fs::write(&path, content)?;
-    Ok(path)
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+        };
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let val_name: Vec<u16> = "RustedColor\0".encode_utf16().collect();
+        let val_data: Vec<u16> = exec_line.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+        if rc != 0 {
+            anyhow::bail!("RegOpenKeyExW failed with code {}", rc);
+        }
+        let rc2 = unsafe {
+            RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                val_data.as_ptr() as *const u8,
+                (val_data.len() * 2) as u32,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if rc2 != 0 {
+            anyhow::bail!("RegSetValueExW failed with code {}", rc2);
+        }
+        Ok(autostart_desktop_path())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let path = autostart_desktop_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=RustedColor\n\
+             Comment=OpenRGB RGB lighting control in Rust\n\
+             Exec={}\n\
+             Terminal=false\n\
+             Categories=Utility;\n\
+             X-GNOME-Autostart-enabled=true\n",
+            exec_line
+        );
+        std::fs::write(&path, content)?;
+        Ok(path)
+    }
 }
 
 pub fn disable_autostart() -> Result<()> {
-    let path = autostart_desktop_path();
-    if path.exists() {
-        std::fs::remove_file(&path)?;
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+        };
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let val_name: Vec<u16> = "RustedColor\0".encode_utf16().collect();
+        let mut hkey = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) } == 0 {
+            let _ = unsafe { RegDeleteValueW(hkey, val_name.as_ptr()) };
+            unsafe { RegCloseKey(hkey) };
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let path = autostart_desktop_path();
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
 }

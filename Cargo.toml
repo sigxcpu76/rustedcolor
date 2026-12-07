@@ -26,8 +26,8 @@ byteorder = "1.5"
 rand = "0.8"
 dirs = "5.0"
 clap = { version = "4.5", features = ["derive"] }
-hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
-rusb = "0.9"
+hidapi = { version = "2.6", default-features = false }
+rusb = { version = "0.9", features = ["vendored"] }
 gif = "0.14"
 eframe = "0.31"
 egui = "0.31"

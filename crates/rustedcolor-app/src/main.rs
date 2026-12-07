@@ -148,7 +148,6 @@ fn main() -> Result<()> {
         tray_tx: tray_handle.tx.clone(),
     });
 
-    #[cfg(unix)]
     ipc::start_ipc_server(sock_path.clone(), daemon.clone())?;
 
     let mut gui_child: Option<Child> = None;

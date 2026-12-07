@@ -364,7 +364,237 @@ mod linux_impl {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+mod linux_impl {
+    use super::{SerialConfig, SerialParity, SerialPortInfo, SerialStopBits, SerialTransport};
+    use anyhow::{Context, Result};
+    use std::io;
+    use windows_sys::Win32::Devices::Communication::{
+        CLRDTR, CLRRTS, COMMTIMEOUTS, ClearCommBreak, DCB, EVENPARITY, EscapeCommFunction,
+        GetCommState, NOPARITY, ODDPARITY, ONESTOPBIT, PURGE_RXCLEAR, PurgeComm, SETDTR, SETRTS,
+        SetCommBreak, SetCommState, SetCommTimeouts, TWOSTOPBITS,
+    };
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, ReadFile, WriteFile,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
+    };
+
+    pub struct NativeSerialPort {
+        port_path: String,
+        handle: HANDLE,
+    }
+
+    // SAFETY: Win32 serial HANDLE is owned exclusively by NativeSerialPort and accessed via &mut self.
+    unsafe impl Send for NativeSerialPort {}
+
+    impl Drop for NativeSerialPort {
+        fn drop(&mut self) {
+            if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+                unsafe { CloseHandle(self.handle) };
+            }
+        }
+    }
+
+    impl NativeSerialPort {
+        pub fn open(port_path: &str, config: SerialConfig) -> Result<Self> {
+            let win_path = if port_path.starts_with(r"\\.\") {
+                port_path.to_string()
+            } else {
+                format!(r"\\.\{}", port_path)
+            };
+            let wide: Vec<u16> = win_path.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("failed to open serial port '{}'", port_path));
+            }
+
+            let mut dcb: DCB = unsafe { std::mem::zeroed() };
+            dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
+            if unsafe { GetCommState(handle, &mut dcb) } == 0 {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                return Err(err.into());
+            }
+            dcb.BaudRate = config.baud_rate;
+            dcb.ByteSize = config.data_bits;
+            dcb.Parity = match config.parity {
+                SerialParity::None => NOPARITY,
+                SerialParity::Even => EVENPARITY,
+                SerialParity::Odd => ODDPARITY,
+            };
+            dcb.StopBits = match config.stop_bits {
+                SerialStopBits::One => ONESTOPBIT,
+                SerialStopBits::Two => TWOSTOPBITS,
+            };
+            if unsafe { SetCommState(handle, &dcb) } == 0 {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                return Err(err.into());
+            }
+
+            let timeouts = COMMTIMEOUTS {
+                ReadIntervalTimeout: 50,
+                ReadTotalTimeoutMultiplier: 0,
+                ReadTotalTimeoutConstant: 100,
+                WriteTotalTimeoutMultiplier: 0,
+                WriteTotalTimeoutConstant: 500,
+            };
+            let _ = unsafe { SetCommTimeouts(handle, &timeouts) };
+
+            Ok(Self {
+                port_path: port_path.to_string(),
+                handle,
+            })
+        }
+
+        pub fn open_baud(port_path: &str, baud: u32) -> Result<Self> {
+            Self::open(port_path, SerialConfig::new(baud))
+        }
+    }
+
+    impl SerialTransport for NativeSerialPort {
+        fn port_name(&self) -> &str {
+            &self.port_path
+        }
+
+        fn write(&mut self, data: &[u8]) -> Result<usize> {
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(written as usize)
+        }
+
+        fn read(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+            let timeouts = COMMTIMEOUTS {
+                ReadIntervalTimeout: 0,
+                ReadTotalTimeoutMultiplier: 0,
+                ReadTotalTimeoutConstant: timeout_ms.max(1),
+                WriteTotalTimeoutMultiplier: 0,
+                WriteTotalTimeoutConstant: 500,
+            };
+            let _ = unsafe { SetCommTimeouts(self.handle, &timeouts) };
+            let mut read: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(read as usize)
+        }
+
+        fn flush_rx(&mut self) -> Result<()> {
+            if unsafe { PurgeComm(self.handle, PURGE_RXCLEAR) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+
+        fn set_dtr(&mut self, level: bool) -> Result<()> {
+            let func = if level { SETDTR } else { CLRDTR };
+            if unsafe { EscapeCommFunction(self.handle, func) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+
+        fn set_rts(&mut self, level: bool) -> Result<()> {
+            let func = if level { SETRTS } else { CLRRTS };
+            if unsafe { EscapeCommFunction(self.handle, func) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+
+        fn send_break(&mut self, duration_ms: u32) -> Result<()> {
+            let _ = unsafe { SetCommBreak(self.handle) };
+            std::thread::sleep(std::time::Duration::from_millis(duration_ms.max(1) as u64));
+            let _ = unsafe { ClearCommBreak(self.handle) };
+            Ok(())
+        }
+    }
+
+    pub fn enumerate_usb_serial_ports() -> Vec<SerialPortInfo> {
+        let mut ports = Vec::new();
+        let subkey: Vec<u16> = "HARDWARE\\DEVICEMAP\\SERIALCOMM\0".encode_utf16().collect();
+        let mut hkey = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+            return ports;
+        }
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut data_buf = [0u16; 256];
+            let mut data_bytes = (data_buf.len() * 2) as u32;
+            let mut reg_type = 0u32;
+            let res = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut reg_type,
+                    data_buf.as_mut_ptr() as *mut u8,
+                    &mut data_bytes,
+                )
+            };
+            if res != 0 {
+                break;
+            }
+            let u16_len = (data_bytes as usize / 2).min(data_buf.len());
+            let end = data_buf[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+            let port_name = String::from_utf16_lossy(&data_buf[..end]).trim().to_string();
+            if !port_name.is_empty() {
+                ports.push(SerialPortInfo {
+                    port_path: port_name,
+                    vendor_id: 0,
+                    product_id: 0,
+                    manufacturer: String::new(),
+                    product: String::new(),
+                    serial: String::new(),
+                });
+            }
+            index += 1;
+        }
+        unsafe { RegCloseKey(hkey) };
+        ports.sort_by(|a, b| a.port_path.cmp(&b.port_path));
+        ports
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod linux_impl {
     use super::{SerialConfig, SerialPortInfo, SerialTransport};
     use anyhow::Result;

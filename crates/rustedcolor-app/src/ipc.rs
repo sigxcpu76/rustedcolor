@@ -619,14 +619,75 @@ pub fn start_ipc_server(sock_path: PathBuf, daemon: Arc<DaemonContext>) -> Resul
     Ok(())
 }
 
-/// Persistent client used by the native Wayland `--window` GUI process.
+#[cfg(not(unix))]
+const WINDOWS_IPC_ADDR: &str = "127.0.0.1:6743";
+
+/// Start the daemon loopback TCP IPC server on non-Unix platforms (Windows).
+#[cfg(not(unix))]
+pub fn start_ipc_server(_sock_path: PathBuf, daemon: Arc<DaemonContext>) -> Result<()> {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(WINDOWS_IPC_ADDR)?;
+    info!("RustedColor daemon IPC listening on {}", WINDOWS_IPC_ADDR);
+
+    std::thread::Builder::new()
+        .name("rustedcolor-ipc-server".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let d = daemon.clone();
+                let _ = std::thread::Builder::new()
+                    .name("rustedcolor-ipc-conn".into())
+                    .spawn(move || {
+                        let mut reader = BufReader::new(match stream.try_clone() {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        });
+                        let mut writer = stream;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
+                                        Ok(req) => d.handle(req),
+                                        Err(e) => IpcResponse::Err(format!("Invalid IPC request: {e}")),
+                                    };
+                                    if let Ok(mut encoded) = serde_json::to_string(&resp) {
+                                        encoded.push('\n');
+                                        if writer.write_all(encoded.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
+        })?;
+    Ok(())
+}
+
+/// Persistent client used by the `--window` GUI process.
 pub struct IpcClient {
+    #[cfg(unix)]
     sock_path: PathBuf,
+    #[cfg(not(unix))]
+    _sock_path: PathBuf,
 }
 
 impl IpcClient {
     pub fn new(sock_path: PathBuf) -> Self {
-        Self { sock_path }
+        Self {
+            #[cfg(unix)]
+            sock_path,
+            #[cfg(not(unix))]
+            _sock_path: sock_path,
+        }
     }
 
     #[cfg(unix)]
@@ -645,8 +706,18 @@ impl IpcClient {
     }
 
     #[cfg(not(unix))]
-    pub fn call(&self, _req: &IpcRequest) -> Result<IpcResponse> {
-        anyhow::bail!("Unix IPC not supported on this OS")
+    pub fn call(&self, req: &IpcRequest) -> Result<IpcResponse> {
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(WINDOWS_IPC_ADDR)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        let mut encoded = serde_json::to_string(req)?;
+        encoded.push('\n');
+        stream.write_all(encoded.as_bytes())?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let resp: IpcResponse = serde_json::from_str(line.trim())?;
+        Ok(resp)
     }
 }
 
