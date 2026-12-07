@@ -1,6 +1,8 @@
 mod autostart;
 mod cli;
 mod gui;
+mod icons;
+mod theme;
 
 use anyhow::Result;
 use clap::Parser;
@@ -76,16 +78,18 @@ fn main() -> Result<()> {
     let start_minimized = args.startminimized;
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 680.0])
-            .with_title("OpenRGB (Rust)"),
+            .with_inner_size([1180.0, 740.0])
+            .with_min_inner_size([880.0, 560.0])
+            .with_title("RustedColor"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "OpenRGB (Rust)",
+        "RustedColor",
         native_options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
             Ok(Box::new(OpenRgbGui::new(
+                cc,
                 rm,
                 effects,
                 hw_sync,
