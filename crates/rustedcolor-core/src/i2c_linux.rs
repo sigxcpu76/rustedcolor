@@ -1,4 +1,5 @@
 use anyhow::Result;
+#[cfg(target_os = "linux")]
 use std::fs::{File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;

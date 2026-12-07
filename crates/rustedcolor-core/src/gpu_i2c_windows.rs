@@ -13,8 +13,8 @@ mod win_gpu_i2c {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use tracing::info;
-    use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     // NVAPI function IDs (matches OpenRGB's nvapi.h)
     const NVAPI_ID_INITIALIZE: u32 = 0x0150_E828;
