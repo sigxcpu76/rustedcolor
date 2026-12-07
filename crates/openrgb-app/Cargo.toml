@@ -1,0 +1,26 @@
+[package]
+name = "openrgb-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openrgb-rs"
+path = "src/main.rs"
+
+[dependencies]
+openrgb-core.workspace = true
+openrgb-sdk.workspace = true
+openrgb-controllers.workspace = true
+openrgb-effects.workspace = true
+openrgb-hardware-sync.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+clap.workspace = true
+dirs.workspace = true
+eframe.workspace = true
+egui.workspace = true

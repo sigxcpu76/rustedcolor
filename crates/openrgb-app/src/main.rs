@@ -1,0 +1,100 @@
+mod autostart;
+mod cli;
+mod gui;
+
+use anyhow::Result;
+use clap::Parser;
+use openrgb_controllers::{VirtualController, register_all_detectors};
+use openrgb_core::ResourceManager;
+use openrgb_effects::EffectsEngine;
+use openrgb_hardware_sync::HardwareSyncEngine;
+use openrgb_sdk::SdkServer;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+use crate::cli::{CliArgs, run_cli_actions};
+use crate::gui::OpenRgbGui;
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = CliArgs::parse();
+    let rm = ResourceManager::new(args.config.clone());
+    register_all_detectors(&rm);
+
+    if !args.nodetect {
+        match rm.detect_devices() {
+            Ok(count) => info!("Detected {} RGB controller(s)", count),
+            Err(e) => warn!("Hardware detection error: {e}"),
+        }
+    }
+
+    if args.virtual_device {
+        rm.add_controller(Box::new(VirtualController::new("Virtual Strip", 20)));
+    }
+
+    if args.autostart_check {
+        println!(
+            "Autostart: {}",
+            if autostart::is_autostart_enabled() { "enabled" } else { "disabled" }
+        );
+    }
+    if let Some(ref extra) = args.autostart_enable {
+        let path = autostart::enable_autostart(extra)?;
+        println!("Autostart enabled: {}", path.display());
+    }
+    if args.autostart_disable {
+        autostart::disable_autostart()?;
+        println!("Autostart disabled.");
+    }
+
+    if args.has_cli_actions() {
+        run_cli_actions(&args, &rm)?;
+        if !args.gui && !args.server {
+            return Ok(());
+        }
+    }
+
+    let mut sdk = SdkServer::new(rm.clone(), args.server_host.clone(), args.server_port);
+    if args.server {
+        sdk.start()?;
+        if !args.gui && !args.has_cli_actions() {
+            info!("Running in headless SDK server mode (Ctrl+C to stop)...");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    }
+
+    let effects = EffectsEngine::new(rm.clone());
+    let hw_sync = HardwareSyncEngine::new(rm.clone());
+
+    let start_minimized = args.startminimized;
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1080.0, 680.0])
+            .with_title("OpenRGB (Rust)"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "OpenRGB (Rust)",
+        native_options,
+        Box::new(move |_cc| {
+            Ok(Box::new(OpenRgbGui::new(
+                rm,
+                effects,
+                hw_sync,
+                sdk,
+                start_minimized,
+            )))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
+
+    Ok(())
+}
