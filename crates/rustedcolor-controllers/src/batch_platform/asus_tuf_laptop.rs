@@ -353,6 +353,8 @@ pub mod windows_wmi {
                 name: "ASUS TUF Laptop Keyboard".into(),
                 vendor: "ASUS".into(),
                 description: "WMI Device".into(),
+                version: String::new(),
+                serial: String::new(),
                 location: ASUS_ACPI_DEVICE_PATH.into(),
                 device_type: DeviceType::Laptop,
                 flags: ControllerFlags::LOCAL,
