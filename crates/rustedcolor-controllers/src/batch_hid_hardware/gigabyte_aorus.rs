@@ -631,25 +631,62 @@ impl RgbController for GigabyteAorusLaptopController {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Gigabyte Aorus Mouse (M2) - 0x1044:0x7A40 if=3 up=FF01 u=1
+// 3. Gigabyte Aorus Mice & AMP900 Mousepad (0xCC/0xCD HID Feature Reports)
+//    M2/M3 (8-byte), XM300/M4/M5/M6/M6 RF/AMP900 (9-byte with leading 0x00)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 const AORUS_MOUSE_VID: u16 = 0x1044;
+#[cfg(test)]
 const AORUS_MOUSE_PID: u16 = 0x7A40;
+
+#[derive(Clone, Copy)]
+struct AorusCcDevice {
+    vid: u16,
+    pid: u16,
+    name: &'static str,
+    dev_type: DeviceType,
+    zone_name: &'static str,
+    iface: Option<i32>,
+    usage_page: u16,
+    usage: Option<u16>,
+    report_id_zero: bool,
+    invert_speed: bool,
+    scale_blue_70: bool,
+}
+
+const AORUS_CC_DEVICES: &[AorusCcDevice] = &[
+    AorusCcDevice { vid: 0x1044, pid: 0x7A40, name: "Gigabyte Aorus M2", dev_type: DeviceType::Mouse, zone_name: "Logo", iface: Some(3), usage_page: 0xFF01, usage: Some(1), report_id_zero: false, invert_speed: false, scale_blue_70: false },
+    AorusCcDevice { vid: 0x1044, pid: 0x7A28, name: "Gigabyte Aorus M3", dev_type: DeviceType::Mouse, zone_name: "Logo", iface: Some(3), usage_page: 0xFF01, usage: Some(1), report_id_zero: false, invert_speed: false, scale_blue_70: false },
+    AorusCcDevice { vid: 0x1044, pid: 0x7A13, name: "Gigabyte XM300", dev_type: DeviceType::Mouse, zone_name: "Logo", iface: None, usage_page: 0xFF01, usage: None, report_id_zero: true, invert_speed: false, scale_blue_70: false },
+    AorusCcDevice { vid: 0x1044, pid: 0x7A36, name: "Gigabyte AORUS M5", dev_type: DeviceType::Mouse, zone_name: "Logo", iface: None, usage_page: 0xFF01, usage: None, report_id_zero: true, invert_speed: false, scale_blue_70: false },
+    AorusCcDevice { vid: 0x1044, pid: 0x7A3F, name: "Gigabyte AORUS M4", dev_type: DeviceType::Mouse, zone_name: "Logo", iface: None, usage_page: 0xFF01, usage: None, report_id_zero: true, invert_speed: false, scale_blue_70: false },
+    AorusCcDevice { vid: 0x0414, pid: 0x7A55, name: "Gigabyte AORUS M6", dev_type: DeviceType::Mouse, zone_name: "Logo", iface: None, usage_page: 0xFF02, usage: None, report_id_zero: true, invert_speed: true, scale_blue_70: true },
+    AorusCcDevice { vid: 0x0414, pid: 0x7A56, name: "Gigabyte AORUS M6 Wireless", dev_type: DeviceType::Mouse, zone_name: "Logo", iface: None, usage_page: 0xFF02, usage: None, report_id_zero: true, invert_speed: false, scale_blue_70: false },
+    AorusCcDevice { vid: 0x1044, pid: 0x7A48, name: "Gigabyte AORUS AMP900", dev_type: DeviceType::Mousemat, zone_name: "Mousemat", iface: None, usage_page: 0xFF01, usage: None, report_id_zero: true, invert_speed: false, scale_blue_70: false },
+];
 
 pub struct GigabyteAorusMouseController {
     dev: Box<dyn HidTransport>,
+    report_id_zero: bool,
+    invert_speed: bool,
+    scale_blue_70: bool,
     state: ControllerState,
 }
 
 impl GigabyteAorusMouseController {
     pub fn open(dev: Box<dyn HidTransport>, info: &HidDeviceInfo) -> Self {
+        let cfg = AORUS_CC_DEVICES
+            .iter()
+            .find(|d| d.vid == info.vendor_id && d.pid == info.product_id)
+            .copied()
+            .unwrap_or(AORUS_CC_DEVICES[0]);
         let mut state = new_state(
-            "Gigabyte Aorus M2".to_string(),
+            cfg.name.to_string(),
             "Gigabyte".to_string(),
-            DeviceType::Mouse,
+            cfg.dev_type,
         );
-        state.description = "Gigabyte Aorus Mouse Device".to_string();
+        state.description = format!("{} Device", cfg.name);
         state.location = format!("HID: {}", info.path_str);
         state.serial = info.serial_number.clone();
 
@@ -712,7 +749,7 @@ impl GigabyteAorusMouseController {
         ];
 
         state.zones.push(Zone {
-            name: "Logo".to_string(),
+            name: cfg.zone_name.to_string(),
             zone_type: ZoneType::Single,
             leds_min: 1,
             leds_max: 1,
@@ -721,12 +758,18 @@ impl GigabyteAorusMouseController {
             ..Default::default()
         });
         state.leds.push(Led {
-            name: "Logo".to_string(),
+            name: cfg.zone_name.to_string(),
             value: 0,
         });
         state.setup_colors();
 
-        Self { dev, state }
+        Self {
+            dev,
+            report_id_zero: cfg.report_id_zero,
+            invert_speed: cfg.invert_speed,
+            scale_blue_70: cfg.scale_blue_70,
+            state,
+        }
     }
 
     fn apply(&self) {
@@ -735,21 +778,32 @@ impl GigabyteAorusMouseController {
         };
         if mode.value == 0xFE {
             let c = self.state.colors[0];
-            let buf = [0xCD, 0x00, c.r(), c.g(), c.b(), 0x00, 0x00, 0x00];
-            let _ = self.dev.send_feature_report(&buf);
+            if self.report_id_zero {
+                let _ = self.dev.send_feature_report(&[0x00, 0xCD, 0x00, c.r(), c.g(), c.b(), 0x00, 0x00, 0x00]);
+            } else {
+                let _ = self.dev.send_feature_report(&[0xCD, 0x00, c.r(), c.g(), c.b(), 0x00, 0x00, 0x00]);
+            }
         } else {
             let c = mode.colors.first().copied().unwrap_or_default();
-            let buf = [
-                0xCC,
-                mode.value as u8,
-                mode.brightness as u8,
-                c.r(),
-                c.g(),
-                c.b(),
-                mode.speed as u8,
-                0x00,
-            ];
-            let _ = self.dev.send_feature_report(&buf);
+            let blue = if self.scale_blue_70 {
+                ((c.b() as f64) * 0.7) as u8
+            } else {
+                c.b()
+            };
+            let sp = if self.invert_speed {
+                11u8.saturating_sub(mode.speed as u8).min(10)
+            } else {
+                mode.speed as u8
+            };
+            if self.report_id_zero {
+                let _ = self.dev.send_feature_report(&[
+                    0x00, 0xCC, mode.value as u8, mode.brightness as u8, c.r(), c.g(), blue, sp, 0x00,
+                ]);
+            } else {
+                let _ = self.dev.send_feature_report(&[
+                    0xCC, mode.value as u8, mode.brightness as u8, c.r(), c.g(), blue, sp, 0x00,
+                ]);
+            }
         }
     }
 }
@@ -764,11 +818,24 @@ impl RgbController for GigabyteAorusMouseController {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Gigabyte Aorus PC Case (C300 GLASS) - 0x1044:0x7A30 if=0 up=FF01 u=1
+// 4. Gigabyte Aorus CxLedCtrl Devices (C300 GLASS, AC300W LITE, ATC700, P7, H5, Gaming Boxes)
+//    0x1044:{0x7A27, 0x7A29, 0x7A30, 0x7A32, 0x7A34, 0x7A3C, 0x7A3D, 0x7A3E} if=0 up=FF01 u=1
 // ---------------------------------------------------------------------------
 
 const AORUS_CASE_VID: u16 = 0x1044;
+#[cfg(test)]
 const AORUS_CASE_PID: u16 = 0x7A30;
+
+const AORUS_CX_DEVICES: &[(u16, &str, DeviceType, &str)] = &[
+    (0x7A30, "Gigabyte AORUS C300 GLASS", DeviceType::Case, "Case"),
+    (0x7A3D, "Gigabyte AORUS AC300W LITE", DeviceType::Case, "Case"),
+    (0x7A27, "Gigabyte AORUS GTX 1070 Gaming Box", DeviceType::Gpu, "Gaming Box"),
+    (0x7A3C, "Gigabyte AORUS GTX 1080 Gaming Box", DeviceType::Gpu, "Gaming Box"),
+    (0x7A3E, "Gigabyte AORUS Gaming Box", DeviceType::Gpu, "Gaming Box"),
+    (0x7A29, "Gigabyte AORUS ATC700", DeviceType::Cooler, "Cooler"),
+    (0x7A32, "Gigabyte AORUS P7", DeviceType::Mousemat, "Mousemat"),
+    (0x7A34, "Gigabyte AORUS H5", DeviceType::Headset, "Headset"),
+];
 
 pub struct GigabyteAorusPcCaseController {
     dev: Box<dyn HidTransport>,
@@ -777,12 +844,16 @@ pub struct GigabyteAorusPcCaseController {
 
 impl GigabyteAorusPcCaseController {
     pub fn open(dev: Box<dyn HidTransport>, info: &HidDeviceInfo) -> Self {
+        let &(_, name, dev_type, zone_name) = AORUS_CX_DEVICES
+            .iter()
+            .find(|&&(pid, _, _, _)| pid == info.product_id)
+            .unwrap_or(&AORUS_CX_DEVICES[0]);
         let mut state = new_state(
-            "Gigabyte AORUS C300 GLASS".to_string(),
+            name.to_string(),
             "Gigabyte".to_string(),
-            DeviceType::Case,
+            dev_type,
         );
-        state.description = "Gigabyte AORUS PC Case Device".to_string();
+        state.description = format!("{name} Device");
         state.location = format!("HID: {}", info.path_str);
         state.serial = info.serial_number.clone();
 
@@ -853,7 +924,7 @@ impl GigabyteAorusPcCaseController {
         ];
 
         state.zones.push(Zone {
-            name: "Case".to_string(),
+            name: zone_name.to_string(),
             zone_type: ZoneType::Single,
             leds_min: 1,
             leds_max: 1,
@@ -862,7 +933,7 @@ impl GigabyteAorusPcCaseController {
             ..Default::default()
         });
         state.leds.push(Led {
-            name: "Case".to_string(),
+            name: zone_name.to_string(),
             value: 0,
         });
         state.setup_colors();
@@ -1063,7 +1134,312 @@ impl RgbController for GigabyteCastor3Controller {
 }
 
 // ---------------------------------------------------------------------------
-// Detector registrations for all 5 Gigabyte families (10 registrations)
+// 6. Gigabyte Aorus Keyboards (CkLedCtrl 0xCD & CK9LedCtrl 0x20 checksummed)
+// ---------------------------------------------------------------------------
+
+const AORUS_KB_VID: u16 = 0x1044;
+const AORUS_KB_DEVICES: &[(u16, &str, bool)] = &[
+    (0x7A19, "Gigabyte XK700", false),
+    (0x7A1A, "Gigabyte XK700", false),
+    (0x7A2C, "Gigabyte AORUS K7", false),
+    (0x7A2D, "Gigabyte AORUS K7", false),
+    (0x7A2E, "Gigabyte AORUS K7", false),
+    (0x7A2F, "Gigabyte AORUS K7", false),
+    (0x7A4A, "Gigabyte AORUS K1", false),
+    (0x7A4B, "Gigabyte AORUS K1", false),
+    (0x7A35, "Gigabyte AORUS K9 Optical", true),
+];
+
+pub struct GigabyteAorusKeyboardController {
+    dev: Box<dyn HidTransport>,
+    is_k9: bool,
+    state: ControllerState,
+}
+
+impl GigabyteAorusKeyboardController {
+    pub fn open(dev: Box<dyn HidTransport>, info: &HidDeviceInfo) -> Self {
+        let &(_, name, is_k9) = AORUS_KB_DEVICES
+            .iter()
+            .find(|&&(pid, _, _)| pid == info.product_id)
+            .unwrap_or(&AORUS_KB_DEVICES[0]);
+        let mut state = new_state(name.to_string(), "Gigabyte".to_string(), DeviceType::Keyboard);
+        state.description = format!("{name} Keyboard");
+        state.location = format!("HID: {}", info.path_str);
+        state.serial = info.serial_number.clone();
+        state.modes = vec![Mode {
+            name: "Direct".to_string(),
+            value: 0x01,
+            flags: ModeFlags::HAS_PER_LED_COLOR,
+            color_mode: ModeColorMode::PerLed,
+            ..Default::default()
+        }];
+        state.zones.push(Zone {
+            name: "Keyboard".to_string(),
+            zone_type: ZoneType::Single,
+            leds_min: 1,
+            leds_max: 1,
+            leds_count: 1,
+            start_idx: 0,
+            ..Default::default()
+        });
+        state.leds.push(Led { name: "Keyboard".to_string(), value: 0 });
+        state.setup_colors();
+        Self { dev, is_k9, state }
+    }
+
+    fn apply(&self) {
+        let c = self.state.colors[0];
+        if self.is_k9 {
+            let mut buf = [0x00, 0x20, 0x00, 0x00, c.r(), c.g(), c.b(), 0x00, 0x00];
+            let sum = buf[1..8].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            buf[8] = 0xFFu8.wrapping_sub(sum);
+            let _ = self.dev.send_feature_report(&buf);
+        } else {
+            let _ = self.dev.send_feature_report(&[0x00, 0xCD, 0x00, c.r(), c.g(), c.b(), 0x00, 0x00, 0x00]);
+        }
+    }
+}
+
+impl RgbController for GigabyteAorusKeyboardController {
+    fn state(&self) -> &ControllerState { &self.state }
+    fn state_mut(&mut self) -> &mut ControllerState { &mut self.state }
+    fn device_update_leds(&mut self) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_zone_leds(&mut self, _zone_idx: usize) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_single_led(&mut self, _led_idx: usize) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_mode(&mut self) -> Result<()> { self.apply(); Ok(()) }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Gigabyte Aorus C9/CD/B6 Devices (AIO, Waterforce X/EX, C700G, 2080Ti/4090 Gaming Boxes)
+// ---------------------------------------------------------------------------
+
+const AORUS_C9_DEVICES: &[(u16, u16, &str, DeviceType, &str, u16)] = &[
+    (0x1044, 0x7A46, "Gigabyte AORUS Liquid Cooler", DeviceType::Cooler, "Cooler", 0xFF00),
+    (0x1044, 0x7A4E, "Gigabyte AORUS Liquid Cooler", DeviceType::Cooler, "Cooler", 0xFF00),
+    (0x1044, 0x7A4F, "Gigabyte AORUS Liquid Cooler", DeviceType::Cooler, "Cooler", 0xFF00),
+    (0x1044, 0x7A4D, "Gigabyte AORUS Waterforce X", DeviceType::Cooler, "Cooler", 0x0000),
+    (0x1044, 0x7A52, "Gigabyte AORUS Waterforce X", DeviceType::Cooler, "Cooler", 0x0000),
+    (0x1044, 0x7A53, "Gigabyte AORUS Waterforce EX", DeviceType::Cooler, "Cooler", 0x0000),
+    (0x1044, 0x7A49, "Gigabyte AORUS RTX 2080 Ti Gaming Box", DeviceType::Gpu, "Gaming Box", 0xFF01),
+    (0x1044, 0x7A4C, "Gigabyte AORUS C700 GLASS", DeviceType::Case, "Case", 0xFF01),
+    (0x0414, 0x7A59, "Gigabyte AORUS RTX 4090 Gaming Box", DeviceType::Gpu, "Gaming Box", 0xFF01),
+];
+
+pub struct GigabyteAorusC9Controller {
+    dev: Box<dyn HidTransport>,
+    state: ControllerState,
+}
+
+impl GigabyteAorusC9Controller {
+    pub fn open(dev: Box<dyn HidTransport>, info: &HidDeviceInfo) -> Self {
+        let &(_, _, name, dev_type, zone_name, _) = AORUS_C9_DEVICES
+            .iter()
+            .find(|&&(vid, pid, _, _, _, _)| vid == info.vendor_id && pid == info.product_id)
+            .unwrap_or(&AORUS_C9_DEVICES[0]);
+        let mut state = new_state(name.to_string(), "Gigabyte".to_string(), dev_type);
+        state.description = format!("{name} Device");
+        state.location = format!("HID: {}", info.path_str);
+        state.serial = info.serial_number.clone();
+
+        state.modes = vec![
+            Mode {
+                name: "Direct".to_string(),
+                value: 0x01,
+                flags: ModeFlags::HAS_PER_LED_COLOR | ModeFlags::HAS_BRIGHTNESS,
+                color_mode: ModeColorMode::PerLed,
+                brightness_min: 0,
+                brightness_max: 9,
+                brightness: 9,
+                ..Default::default()
+            },
+            Mode {
+                name: "Breathing".to_string(),
+                value: 0x02,
+                flags: ModeFlags::HAS_SPEED | ModeFlags::HAS_MODE_SPECIFIC_COLOR,
+                speed_min: 0,
+                speed_max: 6,
+                speed: 3,
+                colors_min: 1,
+                colors_max: 1,
+                colors: vec![RgbColor::default()],
+                color_mode: ModeColorMode::ModeSpecific,
+                ..Default::default()
+            },
+            Mode {
+                name: "Flashing".to_string(),
+                value: 0x03,
+                flags: ModeFlags::HAS_SPEED | ModeFlags::HAS_BRIGHTNESS | ModeFlags::HAS_MODE_SPECIFIC_COLOR,
+                speed_min: 0,
+                speed_max: 6,
+                speed: 3,
+                brightness_min: 0,
+                brightness_max: 9,
+                brightness: 9,
+                colors_min: 1,
+                colors_max: 1,
+                colors: vec![RgbColor::default()],
+                color_mode: ModeColorMode::ModeSpecific,
+                ..Default::default()
+            },
+            Mode {
+                name: "Spectrum Cycle".to_string(),
+                value: 0x04,
+                flags: ModeFlags::HAS_SPEED | ModeFlags::HAS_BRIGHTNESS,
+                speed_min: 0,
+                speed_max: 6,
+                speed: 3,
+                brightness_min: 0,
+                brightness_max: 9,
+                brightness: 9,
+                color_mode: ModeColorMode::None,
+                ..Default::default()
+            },
+            Mode {
+                name: "Double Flashing".to_string(),
+                value: 0x06,
+                flags: ModeFlags::HAS_SPEED | ModeFlags::HAS_BRIGHTNESS | ModeFlags::HAS_MODE_SPECIFIC_COLOR,
+                speed_min: 0,
+                speed_max: 6,
+                speed: 3,
+                brightness_min: 0,
+                brightness_max: 9,
+                brightness: 9,
+                colors_min: 1,
+                colors_max: 1,
+                colors: vec![RgbColor::default()],
+                color_mode: ModeColorMode::ModeSpecific,
+                ..Default::default()
+            },
+            Mode {
+                name: "Off".to_string(),
+                value: 0xFE,
+                color_mode: ModeColorMode::None,
+                ..Default::default()
+            },
+        ];
+
+        state.zones.push(Zone {
+            name: zone_name.to_string(),
+            zone_type: ZoneType::Single,
+            leds_min: 1,
+            leds_max: 1,
+            leds_count: 1,
+            start_idx: 0,
+            ..Default::default()
+        });
+        state.leds.push(Led { name: zone_name.to_string(), value: 0 });
+        state.setup_colors();
+        Self { dev, state }
+    }
+
+    fn apply(&self) {
+        let Some(mode) = self.state.modes.get(self.state.active_mode) else {
+            return;
+        };
+        let bright = ((mode.brightness as u8) + 1) * 0x0A;
+        let speed = mode.speed as u8;
+        let (mval, b, s, c) = if mode.value == 0xFE {
+            (0x01u8, 0u8, 0x02u8, RgbColor::default())
+        } else {
+            let color = if mode.color_mode == ModeColorMode::PerLed {
+                self.state.colors[0]
+            } else {
+                mode.colors.first().copied().unwrap_or_default()
+            };
+            (mode.value as u8, bright, if mode.value == 0x01 { 0x02 } else { speed }, color)
+        };
+        let _ = self.dev.send_feature_report(&[0x00, 0xC9, mval, b, s, 0x00, 0x00, 0x00, 0x00]);
+        if mode.color_mode != ModeColorMode::None || mode.value == 0xFE {
+            let _ = self.dev.send_feature_report(&[0x00, 0xCD, c.r(), c.g(), c.b(), 0x00, 0x00, 0x00, 0x00]);
+        }
+        let _ = self.dev.send_feature_report(&[0x00, 0xB6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    }
+}
+
+impl RgbController for GigabyteAorusC9Controller {
+    fn state(&self) -> &ControllerState { &self.state }
+    fn state_mut(&mut self) -> &mut ControllerState { &mut self.state }
+    fn device_update_leds(&mut self) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_zone_leds(&mut self, _zone_idx: usize) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_single_led(&mut self, _led_idx: usize) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_mode(&mut self) -> Result<()> { self.apply(); Ok(()) }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Gigabyte Aorus 0x99/0xCF Devices (P1200W PSU 6144-byte write, Waterforce H 9-byte feature)
+// ---------------------------------------------------------------------------
+
+const AORUS_CF_DEVICES: &[(u16, u16, &str, DeviceType, &str, bool)] = &[
+    (0x1044, 0x7A50, "Gigabyte AORUS P1200W", DeviceType::Accessory, "PSU", true),
+    (0x1044, 0x7A51, "Gigabyte AORUS Waterforce H", DeviceType::Cooler, "Cooler", false),
+];
+
+pub struct GigabyteAorusCfController {
+    dev: Box<dyn HidTransport>,
+    use_6144_write: bool,
+    state: ControllerState,
+}
+
+impl GigabyteAorusCfController {
+    pub fn open(dev: Box<dyn HidTransport>, info: &HidDeviceInfo) -> Self {
+        let &(_, _, name, dev_type, zone_name, use_6144_write) = AORUS_CF_DEVICES
+            .iter()
+            .find(|&&(vid, pid, _, _, _, _)| vid == info.vendor_id && pid == info.product_id)
+            .unwrap_or(&AORUS_CF_DEVICES[0]);
+        let mut state = new_state(name.to_string(), "Gigabyte".to_string(), dev_type);
+        state.description = format!("{name} Device");
+        state.location = format!("HID: {}", info.path_str);
+        state.serial = info.serial_number.clone();
+        state.modes = vec![Mode {
+            name: "Direct".to_string(),
+            value: 0x01,
+            flags: ModeFlags::HAS_PER_LED_COLOR,
+            color_mode: ModeColorMode::PerLed,
+            ..Default::default()
+        }];
+        state.zones.push(Zone {
+            name: zone_name.to_string(),
+            zone_type: ZoneType::Single,
+            leds_min: 1,
+            leds_max: 1,
+            leds_count: 1,
+            start_idx: 0,
+            ..Default::default()
+        });
+        state.leds.push(Led { name: zone_name.to_string(), value: 0 });
+        state.setup_colors();
+        Self { dev, use_6144_write, state }
+    }
+
+    fn apply(&self) {
+        let c = self.state.colors[0];
+        if self.use_6144_write {
+            let mut buf = vec![0u8; CASTOR3_OUT_TOTAL];
+            buf[0] = CASTOR3_REPORT_ID;
+            buf[1] = 0xCF;
+            buf[2] = c.r();
+            buf[3] = c.g();
+            buf[4] = c.b();
+            let _ = self.dev.write(&buf);
+        } else {
+            let _ = self.dev.send_feature_report(&[
+                CASTOR3_REPORT_ID, 0xCF, 0x01, c.r(), c.g(), c.b(), 0x00, 0x00, 0x00,
+            ]);
+        }
+    }
+}
+
+impl RgbController for GigabyteAorusCfController {
+    fn state(&self) -> &ControllerState { &self.state }
+    fn state_mut(&mut self) -> &mut ControllerState { &mut self.state }
+    fn device_update_leds(&mut self) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_zone_leds(&mut self, _zone_idx: usize) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_single_led(&mut self, _led_idx: usize) -> Result<()> { self.apply(); Ok(()) }
+    fn device_update_mode(&mut self) -> Result<()> { self.apply(); Ok(()) }
+}
+
+// ---------------------------------------------------------------------------
+// Detector registrations for all Gigabyte AORUS HID families
 // ---------------------------------------------------------------------------
 
 pub fn register(rm: &ResourceManager) {
@@ -1100,31 +1476,35 @@ pub fn register(rm: &ResourceManager) {
         );
     }
 
-    register_hid_entry(
-        rm,
-        "Gigabyte Aorus M2",
-        HardwareHidMatch::new(
-            Some(AORUS_MOUSE_VID),
-            Some(AORUS_MOUSE_PID),
-            Some(3),
-            Some(0xFF01),
-            Some(1),
-        ),
-        |dev, info| Some(Box::new(GigabyteAorusMouseController::open(dev, info))),
-    );
+    for cfg in AORUS_CC_DEVICES {
+        register_hid_entry(
+            rm,
+            cfg.name,
+            HardwareHidMatch::new(
+                Some(cfg.vid),
+                Some(cfg.pid),
+                cfg.iface,
+                Some(cfg.usage_page),
+                cfg.usage,
+            ),
+            |dev, info| Some(Box::new(GigabyteAorusMouseController::open(dev, info))),
+        );
+    }
 
-    register_hid_entry(
-        rm,
-        "Gigabyte AORUS C300 GLASS",
-        HardwareHidMatch::new(
-            Some(AORUS_CASE_VID),
-            Some(AORUS_CASE_PID),
-            Some(0),
-            Some(0xFF01),
-            Some(1),
-        ),
-        |dev, info| Some(Box::new(GigabyteAorusPcCaseController::open(dev, info))),
-    );
+    for &(pid, name, _, _) in AORUS_CX_DEVICES {
+        register_hid_entry(
+            rm,
+            name,
+            HardwareHidMatch::new(
+                Some(AORUS_CASE_VID),
+                Some(pid),
+                Some(0),
+                Some(0xFF01),
+                Some(1),
+            ),
+            |dev, info| Some(Box::new(GigabyteAorusPcCaseController::open(dev, info))),
+        );
+    }
 
     register_hid_entry(
         rm,
@@ -1138,6 +1518,47 @@ pub fn register(rm: &ResourceManager) {
         ),
         |dev, info| Some(Box::new(GigabyteCastor3Controller::open(dev, info))),
     );
+
+    for &(pid, name, is_k9) in AORUS_KB_DEVICES {
+        let usage_page = if is_k9 { 0xFF02 } else { 0xFF01 };
+        register_hid_entry(
+            rm,
+            name,
+            HardwareHidMatch::new(
+                Some(AORUS_KB_VID),
+                Some(pid),
+                None,
+                Some(usage_page),
+                None,
+            ),
+            |dev, info| Some(Box::new(GigabyteAorusKeyboardController::open(dev, info))),
+        );
+    }
+
+    for &(vid, pid, name, _, _, usage_page) in AORUS_C9_DEVICES {
+        register_hid_entry(
+            rm,
+            name,
+            HardwareHidMatch::new(
+                Some(vid),
+                Some(pid),
+                None,
+                Some(usage_page),
+                None,
+            ),
+            |dev, info| Some(Box::new(GigabyteAorusC9Controller::open(dev, info))),
+        );
+    }
+
+    for &(vid, pid, name, _, _, use_6144_write) in AORUS_CF_DEVICES {
+        let usage_page = if use_6144_write { 0x0000 } else { 0xFF02 };
+        register_hid_entry(
+            rm,
+            name,
+            HardwareHidMatch::new(Some(vid), Some(pid), None, Some(usage_page), None),
+            |dev, info| Some(Box::new(GigabyteAorusCfController::open(dev, info))),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1244,5 +1665,52 @@ mod tests {
         assert_eq!(w[0].len(), CASTOR3_OUT_TOTAL);
         assert_eq!(w[1][1..5], [0xCD, 0xFF, 0x80, 0x00]);
         assert_eq!(w[2][1], 0xB6);
+
+        // 6. Section 1 & 2 additions: M6 (9-byte 0xCC inverted speed), K7 (0xCD), K9 (0x20 checksummed), C9 (Waterforce X), P1200W (6144 write), Waterforce H (9-byte feature)
+        let m_m6 = MockHidTransport::new();
+        let mut m6 = GigabyteAorusMouseController::open(Box::new(m_m6.clone()), &mk_info(0x0414, 0x7A55));
+        assert_eq!(m6.state().name, "Gigabyte AORUS M6");
+        m6.state_mut().active_mode = 2; // Pulse, default speed=5 -> inverted 11-5=6
+        m6.state_mut().modes[2].colors[0] = RgbColor::from_rgb(0x10, 0x20, 0x30);
+        m6.device_update_mode().unwrap();
+        // Blue scaled by 0.7: (0x30 = 48) * 0.7 = 33 (0x21)
+        assert_eq!(m_m6.feature_reports_sent()[0], vec![0x00, 0xCC, 0x02, 100, 0x10, 0x20, 0x21, 6, 0x00]);
+
+        let m_k7 = MockHidTransport::new();
+        let mut k7 = GigabyteAorusKeyboardController::open(Box::new(m_k7.clone()), &mk_info(0x1044, 0x7A2C));
+        k7.state_mut().colors[0] = RgbColor::from_rgb(0x11, 0x22, 0x33);
+        k7.device_update_leds().unwrap();
+        assert_eq!(m_k7.feature_reports_sent()[0], vec![0x00, 0xCD, 0x00, 0x11, 0x22, 0x33, 0x00, 0x00, 0x00]);
+
+        let m_k9 = MockHidTransport::new();
+        let mut k9 = GigabyteAorusKeyboardController::open(Box::new(m_k9.clone()), &mk_info(0x1044, 0x7A35));
+        k9.state_mut().colors[0] = RgbColor::from_rgb(0x10, 0x20, 0x30);
+        k9.device_update_leds().unwrap();
+        let k9_rep = &m_k9.feature_reports_sent()[0];
+        assert_eq!(&k9_rep[0..8], &[0x00, 0x20, 0x00, 0x00, 0x10, 0x20, 0x30, 0x00]);
+        assert_eq!(k9_rep[8], 0xFFu8.wrapping_sub(0x20 + 0x10 + 0x20 + 0x30));
+
+        let m_c9 = MockHidTransport::new();
+        let mut wfx = GigabyteAorusC9Controller::open(Box::new(m_c9.clone()), &mk_info(0x1044, 0x7A52));
+        wfx.state_mut().colors[0] = RgbColor::from_rgb(0xAA, 0xBB, 0xCC);
+        wfx.device_update_leds().unwrap();
+        let c9_reps = m_c9.feature_reports_sent();
+        assert_eq!(c9_reps.len(), 3);
+        assert_eq!(c9_reps[0][1..4], [0xC9, 0x01, 0x64]);
+        assert_eq!(c9_reps[1][1..5], [0xCD, 0xAA, 0xBB, 0xCC]);
+        assert_eq!(c9_reps[2][1], 0xB6);
+
+        let m_psu = MockHidTransport::new();
+        let mut psu = GigabyteAorusCfController::open(Box::new(m_psu.clone()), &mk_info(0x1044, 0x7A50));
+        psu.state_mut().colors[0] = RgbColor::from_rgb(0xDE, 0xAD, 0xBE);
+        psu.device_update_leds().unwrap();
+        assert_eq!(m_psu.writes()[0].len(), CASTOR3_OUT_TOTAL);
+        assert_eq!(&m_psu.writes()[0][0..5], &[0x99, 0xCF, 0xDE, 0xAD, 0xBE]);
+
+        let m_wfh = MockHidTransport::new();
+        let mut wfh = GigabyteAorusCfController::open(Box::new(m_wfh.clone()), &mk_info(0x1044, 0x7A51));
+        wfh.state_mut().colors[0] = RgbColor::from_rgb(0x01, 0x02, 0x03);
+        wfh.device_update_leds().unwrap();
+        assert_eq!(m_wfh.feature_reports_sent()[0], vec![0x99, 0xCF, 0x01, 0x01, 0x02, 0x03, 0x00, 0x00, 0x00]);
     }
 }

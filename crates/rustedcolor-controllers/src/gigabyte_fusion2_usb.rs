@@ -10,17 +10,21 @@ use tracing::{debug, info, warn};
 
 pub const IT8297_VID: u16 = 0x048D;
 pub const IT5711_PID: u16 = 0x5711;
+pub const IT8295_MON_PID: u16 = 0x8295;
 pub const IT8297_PID: u16 = 0x8297;
 pub const IT5702_PID: u16 = 0x5702;
 pub const IT8950_PID: u16 = 0x8950;
 pub const GC_USB_VID: u16 = 0x0414;
+pub const GC_0001_PID: u16 = 0x0001;
 pub const GC_A100_PID: u16 = 0xA100;
 
 pub const GIGABYTE_FUSION2_USB_UDEV_IDS: &[(Option<u16>, Option<u16>)] = &[
+    (Some(IT8297_VID), Some(IT8295_MON_PID)),
     (Some(IT8297_VID), Some(IT8297_PID)),
     (Some(IT8297_VID), Some(IT8950_PID)),
     (Some(IT8297_VID), Some(IT5702_PID)),
     (Some(IT8297_VID), Some(IT5711_PID)),
+    (Some(GC_USB_VID), Some(GC_0001_PID)),
     (Some(GC_USB_VID), Some(GC_A100_PID)),
 ];
 
@@ -63,8 +67,15 @@ pub struct GigabyteFusion2UsbController {
 
 impl GigabyteFusion2UsbController {
     pub fn open(dev: Box<dyn HidTransport>, pid: u16, location: String) -> Result<Self> {
-        let board_name = read_dmi_board_name();
-        let display_name = if board_name.is_empty() {
+        let is_monitor = pid == IT8295_MON_PID;
+        let board_name = if is_monitor {
+            String::new()
+        } else {
+            read_dmi_board_name()
+        };
+        let display_name = if is_monitor {
+            "Gigabyte AORUS Monitor".to_string()
+        } else if board_name.is_empty() {
             format!("Gigabyte RGB Fusion 2 USB (0x{:04X})", pid)
         } else {
             board_name.clone()
@@ -123,95 +134,113 @@ impl GigabyteFusion2UsbController {
             1
         };
 
-        let zone_meta = vec![
-            ZoneMeta { led_idx: 5, argb_header: Some(HDR_D_LED1_ARGB), effect_disable_bit: 0x01 },
-            ZoneMeta { led_idx: 6, argb_header: Some(HDR_D_LED2_ARGB), effect_disable_bit: 0x02 },
-            ZoneMeta { led_idx: 7, argb_header: Some(HDR_D_LED3_ARGB), effect_disable_bit: 0x08 },
-            ZoneMeta { led_idx: 8, argb_header: Some(HDR_D_LED4_ARGB), effect_disable_bit: 0x10 },
-            ZoneMeta { led_idx: 4, argb_header: None, effect_disable_bit: 0x00 },
-            ZoneMeta { led_idx: 9, argb_header: Some(ONBOARD1_ARGB), effect_disable_bit: 0x20 },
-            ZoneMeta { led_idx: 10, argb_header: Some(ONBOARD2_ARGB), effect_disable_bit: 0x40 },
-        ];
-
-        let zones = vec![
-            Zone {
-                name: "ARGB_V2_1".into(),
-                zone_type: ZoneType::Linear,
-                start_idx: 0,
-                leds_count: 0,
-                leds_min: 0,
-                leds_max: 256,
-                matrix_map: None,
-                segments: Vec::new(),
-                flags: 0,
-            },
-            Zone {
-                name: "ARGB_V2_2".into(),
-                zone_type: ZoneType::Linear,
-                start_idx: 0,
-                leds_count: 0,
-                leds_min: 0,
-                leds_max: 256,
-                matrix_map: None,
-                segments: Vec::new(),
-                flags: 0,
-            },
-            Zone {
-                name: "ARGB_V2_3".into(),
-                zone_type: ZoneType::Linear,
-                start_idx: 0,
-                leds_count: 0,
-                leds_min: 0,
-                leds_max: 256,
-                matrix_map: None,
-                segments: Vec::new(),
-                flags: 0,
-            },
-            Zone {
-                name: "ARGB_V2_4".into(),
-                zone_type: ZoneType::Linear,
-                start_idx: 0,
-                leds_count: 0,
-                leds_min: 0,
-                leds_max: 256,
-                matrix_map: None,
-                segments: Vec::new(),
-                flags: 0,
-            },
-            Zone {
-                name: "LED_C".into(),
-                zone_type: ZoneType::Single,
-                start_idx: 0,
-                leds_count: 1,
-                leds_min: 1,
-                leds_max: 1,
-                matrix_map: None,
-                segments: Vec::new(),
-                flags: 0,
-            },
-            Zone {
-                name: "I/O Cover".into(),
-                zone_type: if io_cover_leds > 1 { ZoneType::Linear } else { ZoneType::Single },
-                start_idx: 0,
-                leds_count: io_cover_leds,
-                leds_min: io_cover_leds,
-                leds_max: io_cover_leds,
-                matrix_map: None,
-                segments: Vec::new(),
-                flags: 0,
-            },
-            Zone {
-                name: "Chipset Accent".into(),
-                zone_type: if chipset_leds > 1 { ZoneType::Linear } else { ZoneType::Single },
-                start_idx: 0,
-                leds_count: chipset_leds,
-                leds_min: chipset_leds,
-                leds_max: chipset_leds,
-                matrix_map: None,
-                segments: Vec::new(),
-                flags: 0,
-            },
-        ];
+        let (zone_meta, zones) = if is_monitor {
+            (
+                vec![ZoneMeta { led_idx: 0, argb_header: None, effect_disable_bit: 0x00 }],
+                vec![Zone {
+                    name: "Monitor".into(),
+                    zone_type: ZoneType::Single,
+                    start_idx: 0,
+                    leds_count: 1,
+                    leds_min: 1,
+                    leds_max: 1,
+                    matrix_map: None,
+                    segments: Vec::new(),
+                    flags: 0,
+                }],
+            )
+        } else {
+            (
+                vec![
+                    ZoneMeta { led_idx: 5, argb_header: Some(HDR_D_LED1_ARGB), effect_disable_bit: 0x01 },
+                    ZoneMeta { led_idx: 6, argb_header: Some(HDR_D_LED2_ARGB), effect_disable_bit: 0x02 },
+                    ZoneMeta { led_idx: 7, argb_header: Some(HDR_D_LED3_ARGB), effect_disable_bit: 0x08 },
+                    ZoneMeta { led_idx: 8, argb_header: Some(HDR_D_LED4_ARGB), effect_disable_bit: 0x10 },
+                    ZoneMeta { led_idx: 4, argb_header: None, effect_disable_bit: 0x00 },
+                    ZoneMeta { led_idx: 9, argb_header: Some(ONBOARD1_ARGB), effect_disable_bit: 0x20 },
+                    ZoneMeta { led_idx: 10, argb_header: Some(ONBOARD2_ARGB), effect_disable_bit: 0x40 },
+                ],
+                vec![
+                    Zone {
+                        name: "ARGB_V2_1".into(),
+                        zone_type: ZoneType::Linear,
+                        start_idx: 0,
+                        leds_count: 0,
+                        leds_min: 0,
+                        leds_max: 256,
+                        matrix_map: None,
+                        segments: Vec::new(),
+                        flags: 0,
+                    },
+                    Zone {
+                        name: "ARGB_V2_2".into(),
+                        zone_type: ZoneType::Linear,
+                        start_idx: 0,
+                        leds_count: 0,
+                        leds_min: 0,
+                        leds_max: 256,
+                        matrix_map: None,
+                        segments: Vec::new(),
+                        flags: 0,
+                    },
+                    Zone {
+                        name: "ARGB_V2_3".into(),
+                        zone_type: ZoneType::Linear,
+                        start_idx: 0,
+                        leds_count: 0,
+                        leds_min: 0,
+                        leds_max: 256,
+                        matrix_map: None,
+                        segments: Vec::new(),
+                        flags: 0,
+                    },
+                    Zone {
+                        name: "ARGB_V2_4".into(),
+                        zone_type: ZoneType::Linear,
+                        start_idx: 0,
+                        leds_count: 0,
+                        leds_min: 0,
+                        leds_max: 256,
+                        matrix_map: None,
+                        segments: Vec::new(),
+                        flags: 0,
+                    },
+                    Zone {
+                        name: "LED_C".into(),
+                        zone_type: ZoneType::Single,
+                        start_idx: 0,
+                        leds_count: 1,
+                        leds_min: 1,
+                        leds_max: 1,
+                        matrix_map: None,
+                        segments: Vec::new(),
+                        flags: 0,
+                    },
+                    Zone {
+                        name: "I/O Cover".into(),
+                        zone_type: if io_cover_leds > 1 { ZoneType::Linear } else { ZoneType::Single },
+                        start_idx: 0,
+                        leds_count: io_cover_leds,
+                        leds_min: io_cover_leds,
+                        leds_max: io_cover_leds,
+                        matrix_map: None,
+                        segments: Vec::new(),
+                        flags: 0,
+                    },
+                    Zone {
+                        name: "Chipset Accent".into(),
+                        zone_type: if chipset_leds > 1 { ZoneType::Linear } else { ZoneType::Single },
+                        start_idx: 0,
+                        leds_count: chipset_leds,
+                        leds_min: chipset_leds,
+                        leds_max: chipset_leds,
+                        matrix_map: None,
+                        segments: Vec::new(),
+                        flags: 0,
+                    },
+                ],
+            )
+        };
 
         let mut state = ControllerState {
             name: display_name,
@@ -220,7 +249,11 @@ impl GigabyteFusion2UsbController {
             version: fw_version,
             serial: String::new(),
             location,
-            device_type: DeviceType::Motherboard,
+            device_type: if is_monitor {
+                DeviceType::Monitor
+            } else {
+                DeviceType::Motherboard
+            },
             flags: ControllerFlags::LOCAL,
             modes: build_fusion2_modes(),
             active_mode: 0,
@@ -627,9 +660,9 @@ pub fn matches_gigabyte_fusion2_usb(info: &HidDeviceInfo) -> bool {
     let vid_pid_match = (info.vendor_id == IT8297_VID
         && matches!(
             info.product_id,
-            IT5711_PID | IT8297_PID | IT5702_PID | IT8950_PID
+            IT5711_PID | IT8295_MON_PID | IT8297_PID | IT5702_PID | IT8950_PID
         ))
-        || (info.vendor_id == GC_USB_VID && info.product_id == GC_A100_PID);
+        || (info.vendor_id == GC_USB_VID && matches!(info.product_id, GC_0001_PID | GC_A100_PID));
     if !vid_pid_match {
         return false;
     }
@@ -694,9 +727,11 @@ mod tests {
     #[test]
     fn detector_matches_all_5_pids() {
         assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x5711, 0xFF89, 0xCC)));
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8295, 0xFF89, 0xCC)));
         assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8297, 0xFF89, 0xCC)));
         assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x5702, 0xFF89, 0xCC)));
         assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8950, 0xFF89, 0xCC)));
+        assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x0414, 0x0001, 0xFF89, 0xCC)));
         assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x0414, 0xA100, 0xFF89, 0xCC)));
         assert!(matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8950, 0, 0)));
         assert!(!matches_gigabyte_fusion2_usb(&make_hid_info(0x048D, 0x8950, 0x0001, 0x06)));

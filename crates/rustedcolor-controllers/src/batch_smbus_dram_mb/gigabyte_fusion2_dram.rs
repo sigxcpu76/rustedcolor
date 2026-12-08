@@ -30,7 +30,7 @@ pub fn test_gigabyte_fusion2_dram(bus: &mut dyn I2cTransport, addr: u8) -> bool 
         return false;
     }
     let _ = bus.write_byte_data(addr, 0xE1, 0x01);
-    if bus.read_word_data(addr, 0xED).ok() != Some(0x3282) {
+    if !matches!(bus.read_word_data(addr, 0xED).ok(), Some(0x3282 | 0x3202)) {
         return false;
     }
     bus.read_word_data(addr, 0xEB).ok() == Some(0x0800)

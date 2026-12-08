@@ -10,7 +10,10 @@ use rustedcolor_core::{
 use tracing::debug;
 
 pub const SIO_ITE8620_ID: u16 = 0x8620;
+pub const SIO_ITE8628_ID: u16 = 0x8628;
+pub const SIO_ITE8686_ID: u16 = 0x8686;
 pub const SIO_ITE8688_ID: u16 = 0x8688;
+pub const SIO_ITE8728_ID: u16 = 0x8728;
 pub const SIO_ITE8792_ID_MASKED: u16 = 0x8790;
 pub const SIO_REG_DEVID: u8 = 0x20;
 pub const SIO_ID_MASK: u16 = 0xFFF8;
@@ -249,8 +252,9 @@ pub fn detect_gigabyte_superio_with(
         let chip_id = ((hi as u16) << 8) | (lo as u16);
         if matches!(
             chip_id & SIO_ID_MASK,
-            SIO_ITE8620_ID | SIO_ITE8688_ID | SIO_ITE8792_ID_MASKED
-        ) {
+            SIO_ITE8620_ID | SIO_ITE8628_ID | SIO_ITE8688_ID | SIO_ITE8728_ID | SIO_ITE8792_ID_MASKED
+        ) || chip_id == SIO_ITE8686_ID
+        {
             return vec![Box::new(GigabyteSuperIoRgbController::new(
                 sio,
                 sioaddr,
