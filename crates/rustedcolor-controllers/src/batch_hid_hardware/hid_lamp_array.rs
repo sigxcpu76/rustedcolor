@@ -313,10 +313,12 @@ fn parse_lamparray_descriptor(desc: &[u8]) -> Option<LampArrayReportIds> {
 }
 
 /// VID/PIDs that expose a LampArray HID collection alongside a dedicated native RGB protocol
-/// (e.g. Gigabyte IT5711/IT8297 `0xCC`). Probing their LampArray interface re-enables LampArray
+/// (e.g. Gigabyte IT8297 `0xCC`, Razer). Probing their LampArray interface re-enables LampArray
 /// firmware mode and overrides native Direct writes.
+/// Note: IT5711 (`0x048D:0x5711`, e.g. X870E AORUS MASTER) requires LampArray (`0x04` multi-update)
+/// because its `0xCC` interface does not override LampArray mode.
 fn is_natively_handled_vid_pid(vid: u16, pid: u16) -> bool {
-    (vid == 0x048D && matches!(pid, 0x5711 | 0x5702 | 0x8295 | 0x8297 | 0x8950))
+    (vid == 0x048D && matches!(pid, 0x5702 | 0x8295 | 0x8297 | 0x8950))
         || (vid == 0x0414 && matches!(pid, 0x0001 | 0xA100))
         || (vid == crate::razer::RAZER_VID && crate::razer::is_known_razer_pid(pid))
 }
@@ -452,5 +454,11 @@ mod tests {
             .expect("should parse LampArray");
         assert_eq!(ctrl.lamps.len(), 1);
         assert_eq!(ctrl.lamps[0].lamp_key, 0x1E);
+    }
+
+    #[test]
+    fn it5711_uses_lamparray_while_it8297_uses_native() {
+        assert!(!is_natively_handled_vid_pid(0x048D, 0x5711));
+        assert!(is_natively_handled_vid_pid(0x048D, 0x8297));
     }
 }
