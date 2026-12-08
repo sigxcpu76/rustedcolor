@@ -2015,10 +2015,83 @@ pub fn match_razer_registration(info: &HidDeviceInfo) -> Option<&'static RazerRe
     })
 }
 
+pub(crate) fn is_known_razer_pid(pid: u16) -> bool {
+    RAZER_DEVICES.iter().any(|s| s.pid == pid)
+}
+
+struct RusbFeatureTransport {
+    handle: rusb::DeviceHandle<rusb::GlobalContext>,
+    iface: u8,
+}
+
+impl Drop for RusbFeatureTransport {
+    fn drop(&mut self) {
+        let _ = self.handle.release_interface(self.iface);
+    }
+}
+
+impl HidTransport for RusbFeatureTransport {
+    fn write(&self, _data: &[u8]) -> Result<usize> {
+        anyhow::bail!("RusbFeatureTransport does not support interrupt writes")
+    }
+
+    fn read_timeout(&self, _buf: &mut [u8], _timeout_ms: i32) -> Result<usize> {
+        anyhow::bail!("RusbFeatureTransport does not support interrupt reads")
+    }
+
+    fn send_feature_report(&self, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let report_id = data[0];
+        let payload = if report_id == 0 { &data[1..] } else { data };
+        let w_value = 0x0300u16 | u16::from(report_id);
+        self.handle.write_control(
+            0x21,
+            0x09,
+            w_value,
+            u16::from(self.iface),
+            payload,
+            Duration::from_millis(1000),
+        )?;
+        Ok(())
+    }
+
+    fn get_feature_report(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let report_id = buf[0];
+        let w_value = 0x0300u16 | u16::from(report_id);
+        if report_id == 0 {
+            let n = self.handle.read_control(
+                0xA1,
+                0x01,
+                w_value,
+                u16::from(self.iface),
+                &mut buf[1..],
+                Duration::from_millis(1000),
+            )?;
+            Ok(n + 1)
+        } else {
+            let n = self.handle.read_control(
+                0xA1,
+                0x01,
+                w_value,
+                u16::from(self.iface),
+                buf,
+                Duration::from_millis(1000),
+            )?;
+            Ok(n)
+        }
+    }
+}
+
 /// HID detector for the full Razer Chroma device matrix.
 pub fn detect_razer(api: &HidApi, devices: &[HidDeviceInfo]) -> Vec<Box<dyn RgbController>> {
     let mut found: Vec<Box<dyn RgbController>> = Vec::new();
     let mut seen_paths = HashSet::new();
+    let mut seen_pids = HashSet::new();
 
     for info in devices {
         let Some(reg) = match_razer_registration(info) else {
@@ -2053,13 +2126,78 @@ pub fn detect_razer(api: &HidApi, devices: &[HidDeviceInfo]) -> Vec<Box<dyn RgbC
                     spec,
                     format!("HID: {}", info.path_str),
                 ) {
-                    Ok(ctrl) => found.push(Box::new(ctrl)),
+                    Ok(ctrl) => {
+                        seen_pids.insert(reg.pid);
+                        found.push(Box::new(ctrl));
+                    }
                     Err(e) => warn!("Failed to init {} at {}: {e}", reg.name, info.path_str),
                 }
             }
             Err(e) => warn!("Failed to open {} at {}: {e}", reg.name, info.path_str),
         }
     }
+
+    // Fallback for Razer devices whose control interface (e.g. interface 3 on Huntsman V3 Pro)
+    // has no input interrupt endpoint and is skipped by Linux usbhid/hidapi.
+    if let Ok(usb_devices) = rusb::devices() {
+        for usb_dev in usb_devices.iter() {
+            let Ok(desc) = usb_dev.device_descriptor() else {
+                continue;
+            };
+            if desc.vendor_id() != RAZER_VID {
+                continue;
+            }
+            let pid = desc.product_id();
+            if seen_pids.contains(&pid) {
+                continue;
+            }
+            let Some(reg) = RAZER_REGISTRATIONS
+                .iter()
+                .find(|r| r.pid == pid && r.handler == RazerHandler::Standard && r.interface.is_some())
+            else {
+                continue;
+            };
+            let Some(iface_i32) = reg.interface.filter(|&i| i >= 0) else {
+                continue;
+            };
+            let iface = iface_i32 as u8;
+            let Some(spec) = RAZER_DEVICES.iter().find(|s| s.pid == pid) else {
+                continue;
+            };
+            let Ok(handle) = usb_dev.open() else {
+                continue;
+            };
+            if handle.kernel_driver_active(iface).unwrap_or(true) {
+                continue;
+            }
+            if let Err(e) = handle.claim_interface(iface) {
+                warn!("Failed to claim USB interface {} for {}: {e}", iface, reg.name);
+                continue;
+            }
+            let loc = format!(
+                "USB: bus {} addr {} iface {}",
+                usb_dev.bus_number(),
+                usb_dev.address(),
+                iface
+            );
+            debug!("Opening {} via libusb fallback at {}", reg.name, loc);
+            let transport = RusbFeatureTransport { handle, iface };
+            match RazerController::open_with_transport(
+                Box::new(transport),
+                None,
+                reg.handler,
+                spec,
+                loc.clone(),
+            ) {
+                Ok(ctrl) => {
+                    seen_pids.insert(pid);
+                    found.push(Box::new(ctrl));
+                }
+                Err(e) => warn!("Failed to init {} at {}: {e}", reg.name, loc),
+            }
+        }
+    }
+
     found
 }
 

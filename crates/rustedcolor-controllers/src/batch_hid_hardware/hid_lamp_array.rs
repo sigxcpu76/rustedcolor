@@ -29,6 +29,7 @@ pub struct HidLampArrayController {
     dev: Box<dyn HidTransport>,
     ids: LampArrayReportIds,
     lamps: Vec<LampAttributes>,
+    autonomous: bool,
     state: ControllerState,
 }
 
@@ -134,8 +135,23 @@ impl HidLampArrayController {
             dev,
             ids,
             lamps,
+            autonomous: true,
             state,
         })
+    }
+
+    fn is_direct_mode(&self) -> bool {
+        self.state
+            .modes
+            .get(self.state.active_mode)
+            .is_none_or(|m| m.value == 0)
+    }
+
+    fn ensure_direct_mode(&mut self) {
+        if self.is_direct_mode() && self.autonomous {
+            self.set_autonomous(false);
+            self.autonomous = false;
+        }
     }
 
     fn set_autonomous(&self, autonomous: bool) {
@@ -178,16 +194,28 @@ impl HidLampArrayController {
 impl RgbController for HidLampArrayController {
     fn state(&self) -> &ControllerState { &self.state }
     fn state_mut(&mut self) -> &mut ControllerState { &mut self.state }
-    fn device_update_leds(&mut self) -> Result<()> { self.send_all_lamps(); Ok(()) }
-    fn device_update_zone_leds(&mut self, _zone_idx: usize) -> Result<()> { self.send_all_lamps(); Ok(()) }
-    fn device_update_single_led(&mut self, _led_idx: usize) -> Result<()> { self.send_all_lamps(); Ok(()) }
+    fn device_update_leds(&mut self) -> Result<()> {
+        self.ensure_direct_mode();
+        self.send_all_lamps();
+        Ok(())
+    }
+    fn device_update_zone_leds(&mut self, _zone_idx: usize) -> Result<()> {
+        self.ensure_direct_mode();
+        self.send_all_lamps();
+        Ok(())
+    }
+    fn device_update_single_led(&mut self, _led_idx: usize) -> Result<()> {
+        self.ensure_direct_mode();
+        self.send_all_lamps();
+        Ok(())
+    }
     fn device_update_mode(&mut self) -> Result<()> {
-        let autonomous = self
-            .state
-            .modes
-            .get(self.state.active_mode)
-            .is_some_and(|m| m.value != 0);
+        let autonomous = !self.is_direct_mode();
         self.set_autonomous(autonomous);
+        self.autonomous = autonomous;
+        if !autonomous {
+            self.send_all_lamps();
+        }
         Ok(())
     }
 }
@@ -284,12 +312,26 @@ fn parse_lamparray_descriptor(desc: &[u8]) -> Option<LampArrayReportIds> {
     Some(ids)
 }
 
+/// VID/PIDs that expose a LampArray HID collection alongside a dedicated native RGB protocol
+/// (e.g. Gigabyte IT5711/IT8297 `0xCC`). Probing their LampArray interface re-enables LampArray
+/// firmware mode and overrides native Direct writes.
+fn is_natively_handled_vid_pid(vid: u16, pid: u16) -> bool {
+    (vid == 0x048D && matches!(pid, 0x5711 | 0x5702 | 0x8295 | 0x8297 | 0x8950))
+        || (vid == 0x0414 && matches!(pid, 0x0001 | 0xA100))
+        || (vid == crate::razer::RAZER_VID && crate::razer::is_known_razer_pid(pid))
+}
+
 pub fn register(rm: &ResourceManager) {
     register_hid_entry(
         rm,
         "HID LampArray Device",
         HardwareHidMatch::new(None, None, None, Some(0x0059), Some(0x0001)),
-        |dev, info| HidLampArrayController::open(dev, info).map(|c| Box::new(c) as Box<dyn RgbController>),
+        |dev, info| {
+            if is_natively_handled_vid_pid(info.vendor_id, info.product_id) {
+                return None;
+            }
+            HidLampArrayController::open(dev, info).map(|c| Box::new(c) as Box<dyn RgbController>)
+        },
     );
 }
 
@@ -349,12 +391,20 @@ mod tests {
         ctrl.device_update_leds().unwrap();
 
         let reps = mock.feature_reports_sent();
-        assert_eq!(reps.len(), 1);
-        assert_eq!(reps[0][0], 0x04);
-        assert_eq!(reps[0][1], 2);
-        assert_eq!(reps[0][2], LAMP_UPDATE_FLAG_UPDATE_COMPLETE);
-        assert_eq!(&reps[0][19..23], &[0xAA, 0xBB, 0xCC, 255]);
-        assert_eq!(&reps[0][23..27], &[0x11, 0x22, 0x33, 255]);
+        assert_eq!(reps.len(), 2);
+        assert_eq!(reps[0], vec![0x06, 0x00]); // Disable AutonomousMode on first Direct update
+        assert_eq!(reps[1][0], 0x04);
+        assert_eq!(reps[1][1], 2);
+        assert_eq!(reps[1][2], LAMP_UPDATE_FLAG_UPDATE_COMPLETE);
+        assert_eq!(&reps[1][19..23], &[0xAA, 0xBB, 0xCC, 255]);
+        assert_eq!(&reps[1][23..27], &[0x11, 0x22, 0x33, 255]);
+
+        // Subsequent updates should not re-send LampArrayControlReport
+        mock.clear();
+        ctrl.device_update_leds().unwrap();
+        let reps2 = mock.feature_reports_sent();
+        assert_eq!(reps2.len(), 1);
+        assert_eq!(reps2[0][0], 0x04);
     }
 
     #[test]
